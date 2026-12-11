@@ -42,6 +42,8 @@ tokio.workspace = true
 egui_extras = { version = "=0.31.1", default-features = false, features = ["file", "image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 csv = "1"
+# Excel export
+rust_xlsxwriter = { version = "0.105", default-features = false }
 directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored", "crypto-rust"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

@@ -345,7 +345,7 @@ impl DbConnection for MongoConn {
                     for m in idx {
                         let name = m.options.as_ref().and_then(|o| o.name.clone()).unwrap_or_default();
                         let unique = m.options.as_ref().and_then(|o| o.unique).unwrap_or(false);
-                        t.indexes.push(IndexInfo { primary: name == "_id_", unique: unique || name == "_id_", columns: m.keys.keys().cloned().collect(), name });
+                        t.indexes.push(IndexInfo { detail: String::new(), primary: name == "_id_", unique: unique || name == "_id_", columns: m.keys.keys().cloned().collect(), name });
                     }
                 }
             }

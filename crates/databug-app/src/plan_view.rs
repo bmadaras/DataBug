@@ -10,14 +10,18 @@ pub struct PlanView {
     pub plan: Plan,
     pub analyze: bool,
     pub elapsed: Duration,
+    /// The statement that was explained, for Ask Claude.
+    pub sql: String,
+    /// Set when *Ask Claude to speed this up* is clicked; the app opens the dialog.
+    pub wants_claude: bool,
     show_raw: bool,
     selected: Option<usize>,
 }
 
 impl PlanView {
-    pub fn new(plan: Plan, analyze: bool, elapsed: Duration) -> Self {
+    pub fn new(plan: Plan, analyze: bool, elapsed: Duration, sql: String) -> Self {
         let show_raw = plan.root.is_none();
-        PlanView { plan, analyze, elapsed, show_raw, selected: None }
+        PlanView { plan, analyze, elapsed, sql, wants_claude: false, show_raw, selected: None }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<String> {
@@ -33,6 +37,9 @@ impl PlanView {
                 if ui.button("Copy original plan").clicked() {
                     ui.ctx().copy_text(self.plan.raw.clone());
                     toast = Some(format!("Plan copied as {}", self.plan.format.to_uppercase()));
+                }
+                if crate::ai::claude_path().is_some() && ui.button("Ask Claude to speed this up").on_hover_text("Sends the query, this plan and the metadata of the tables in it (no row data) to Claude").clicked() {
+                    self.wants_claude = true;
                 }
             });
         });

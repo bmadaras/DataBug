@@ -704,6 +704,13 @@ impl Editor {
         self.wants_focus = true;
     }
 
+    /// Replace a byte range now, as one undoable step (`select` only takes
+    /// effect on the next frame).
+    pub fn replace_range(&mut self, r: Range<usize>, s: &str) {
+        self.selection = Some(r);
+        self.insert(s);
+    }
+
     /// Select a byte range (used to show which statement will run).
     pub fn select(&mut self, r: Range<usize>) {
         self.pending_cursor = Some((r.end, Some(r.start)));

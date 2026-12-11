@@ -368,7 +368,7 @@ async fn alter_round_trip(conn: &mut Box<dyn DbConnection>, d: Dialect, schema: 
     edits[2].column.nullable = false;
     edits.push(ColumnEdit { original: None, column: databug_core::ColumnInfo { name: "note".into(), data_type: "VARCHAR(100)".into(), nullable: true, primary_key: false, default: None }, dropped: false });
     let mut idx = t.indexes.clone();
-    idx.push(databug_core::IndexInfo { name: "gadgets_title_ix".into(), columns: vec!["title".into()], unique: false, primary: false });
+    idx.push(databug_core::IndexInfo { detail: String::new(), name: "gadgets_title_ix".into(), columns: vec!["title".into()], unique: false, primary: false });
     let stmts = ddl::alter_table(d, schema, &t, "gadgets_renamed", &edits, &idx, &[]);
     let sql = ddl::script(d, &stmts);
     run_script(conn, d, &sql).await;
@@ -1345,4 +1345,128 @@ async fn mssql_assembly_statements_parse() {
         eprintln!("{sql}: {e}");
         assert!(!e.to_lowercase().contains("syntax"), "{e}");
     }
+}
+
+/// `DATABUG_TEST_DYNAMODB=http://localhost:8000` (DynamoDB Local). Creates
+/// and drops the table `databug_orders`.
+#[cfg(feature = "dynamodb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamodb_end_to_end() {
+    use aws_sdk_dynamodb::types::{AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection, ProjectionType, ScalarAttributeType};
+    let Ok(endpoint) = std::env::var("DATABUG_TEST_DYNAMODB") else { return };
+    let conf = aws_sdk_dynamodb::Config::builder()
+        .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+        .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+        .endpoint_url(&endpoint)
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new("local", "local", None, None, "test"))
+        .build();
+    let admin = aws_sdk_dynamodb::Client::from_conf(conf);
+    let _ = admin.delete_table().table_name("databug_orders").send().await;
+    let ks = |n: &str, t: KeyType| KeySchemaElement::builder().attribute_name(n).key_type(t).build().unwrap();
+    let ad = |n: &str| AttributeDefinition::builder().attribute_name(n).attribute_type(ScalarAttributeType::S).build().unwrap();
+    admin
+        .create_table()
+        .table_name("databug_orders")
+        .billing_mode(BillingMode::PayPerRequest)
+        .key_schema(ks("customerId", KeyType::Hash))
+        .key_schema(ks("orderId", KeyType::Range))
+        .attribute_definitions(ad("customerId"))
+        .attribute_definitions(ad("orderId"))
+        .attribute_definitions(ad("status"))
+        .global_secondary_indexes(GlobalSecondaryIndex::builder().index_name("byStatus").key_schema(ks("status", KeyType::Hash)).projection(Projection::builder().projection_type(ProjectionType::All).build()).build().unwrap())
+        .send()
+        .await
+        .unwrap();
+
+    let mut cfg = ConnectionConfig::new(DbKind::DynamoDb);
+    cfg.uri = endpoint;
+    cfg.database = "us-east-1".into();
+    let mut conn = connect(&cfg, None).await.unwrap();
+    for (c, o, s, t) in [("c1", "o1", "open", "10"), ("c1", "o2", "paid", "25.5"), ("c2", "o3", "open", "7")] {
+        let c = run(&mut conn, &format!("INSERT INTO \"databug_orders\" VALUE {{'customerId': '{c}', 'orderId': '{o}', 'status': '{s}', 'total': {t}, 'tags': ['a', 'b']}}"), 10).await.unwrap();
+        assert_eq!(c.affected, Some(1));
+    }
+    let cat = conn.introspect().await.unwrap();
+    let t = cat.find_table(None, "databug_orders").unwrap();
+    assert_eq!(t.indexes[0].columns, ["customerId", "orderId"]);
+    assert!(t.indexes.iter().any(|i| i.name == "byStatus" && i.detail.starts_with("GSI")), "{:?}", t.indexes);
+    assert!(t.column("total").is_some(), "sampled attributes are listed");
+
+    // keys first, then the other attributes in name order
+    let c = run(&mut conn, "SELECT * FROM \"databug_orders\" WHERE \"customerId\" = 'c1'", 100).await.unwrap();
+    assert_eq!(c.columns, ["customerId", "orderId", "status", "tags", "total"]);
+    assert_eq!(c.rows.rows(), 2);
+    assert_eq!(c.rows.cell(0, 3), Some("[\"a\",\"b\"]"));
+    let c = run(&mut conn, "SELECT \"orderId\" FROM \"databug_orders\".\"byStatus\" WHERE status = 'open'", 100).await.unwrap();
+    assert_eq!(c.rows.rows(), 2);
+    // "open first 100 rows" writes LIMIT, which DataBug applies itself
+    let c = run(&mut conn, "SELECT * FROM \"databug_orders\" LIMIT 2", 100).await.unwrap();
+    assert_eq!(c.rows.rows(), 2);
+    assert!(c.truncated);
+    run(&mut conn, "UPDATE \"databug_orders\" SET status = 'paid' WHERE \"customerId\" = 'c2' AND \"orderId\" = 'o3'", 10).await.unwrap();
+    let c = run(&mut conn, "SELECT status FROM \"databug_orders\" WHERE \"customerId\" = 'c2'", 10).await.unwrap();
+    assert_eq!(c.rows.cell(0, 0), Some("paid"));
+    let e = run(&mut conn, "SELECT * FROM \"no_such_table\"", 10).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!e.is_empty());
+    admin.delete_table().table_name("databug_orders").send().await.unwrap();
+}
+
+/// Users and roles: the statements the roles tool generates, run against a
+/// real server and read back with its own queries. Needs a superuser in
+/// `DATABUG_TEST_PG`; creates and drops `databug_role*` and `databug_roles`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_roles() {
+    use databug_sql::roles::{self, ObjClass, Role};
+    use std::collections::BTreeMap;
+    let Some(cfg) = pg_cfg() else { return };
+    let mut conn = connect(&cfg, None).await.unwrap();
+    for s in ["DROP SCHEMA IF EXISTS databug_roles CASCADE", "DROP ROLE IF EXISTS \"databug_role 1\"", "DROP ROLE IF EXISTS databug_role_group"] {
+        run(&mut conn, s, 10).await.unwrap();
+    }
+    run(&mut conn, "CREATE SCHEMA databug_roles", 10).await.unwrap();
+    run(&mut conn, "CREATE TABLE databug_roles.orders (id int)", 10).await.unwrap();
+    for s in roles::role_script(None, &Role { name: "databug_role_group".into(), login: false, ..Default::default() }, None) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    let user = Role { name: "databug_role 1".into(), conn_limit: 3, member_of: vec!["databug_role_group".into()], ..Default::default() };
+    for s in roles::role_script(None, &user, Some("it's secret")) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    let all = roles::parse_roles(&databug_drivers::collect(&mut *conn, roles::ROLES_SQL).await.unwrap());
+    let got = all.iter().find(|r| r.name == "databug_role 1").unwrap();
+    assert!(got.login && got.conn_limit == 3 && got.member_of == ["databug_role_group"], "{got:?}");
+    let c = run(&mut conn, "SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = 'databug_role 1'", 10).await.unwrap();
+    assert_eq!(c.rows.cell(0, 0), Some("t"));
+
+    let objs = roles::parse_privileges(&databug_drivers::collect(&mut *conn, &roles::privileges_sql("databug_role 1", "databug_roles")).await.unwrap());
+    let i = objs.iter().position(|o| o.class == ObjClass::Table && o.name == "orders").unwrap();
+    assert!(objs[i].held.is_empty());
+    let s_i = objs.iter().position(|o| o.class == ObjClass::Schema && o.name == "databug_roles").unwrap();
+    let wanted = BTreeMap::from([(i, vec!["SELECT".to_string(), "UPDATE".to_string()]), (s_i, vec!["USAGE".to_string()])]);
+    for s in roles::grant_script("databug_role 1", &objs, &wanted) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    let objs = roles::parse_privileges(&databug_drivers::collect(&mut *conn, &roles::privileges_sql("databug_role 1", "databug_roles")).await.unwrap());
+    let t = objs.iter().find(|o| o.class == ObjClass::Table && o.name == "orders").unwrap();
+    assert!(t.held.contains(&"SELECT".to_string()) && t.held.contains(&"UPDATE".to_string()) && t.held.len() == 2, "{:?}", t.held);
+    let wanted = BTreeMap::from([(objs.iter().position(|o| o.name == "orders").unwrap(), vec!["SELECT".to_string()])]);
+    for s in roles::grant_script("databug_role 1", &objs, &wanted) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    for s in roles::schema_wide_script("databug_role 1", "databug_roles", ObjClass::Table, &["INSERT"], true) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    let objs = roles::parse_privileges(&databug_drivers::collect(&mut *conn, &roles::privileges_sql("databug_role 1", "databug_roles")).await.unwrap());
+    let t = objs.iter().find(|o| o.name == "orders").unwrap();
+    assert!(t.held.contains(&"SELECT".to_string()) && t.held.contains(&"INSERT".to_string()) && !t.held.contains(&"UPDATE".to_string()), "{:?}", t.held);
+
+    // it owns a table now (and default privileges): drop needs the reassign
+    run(&mut conn, "ALTER TABLE databug_roles.orders OWNER TO \"databug_role 1\"", 10).await.unwrap();
+    assert!(run(&mut conn, &roles::drop_role_script("databug_role 1", None)[0], 10).await.is_err());
+    let me = run(&mut conn, "SELECT current_user", 10).await.unwrap().rows.cell(0, 0).unwrap().to_string();
+    for s in roles::drop_role_script("databug_role 1", Some(&me)) {
+        run(&mut conn, &s, 10).await.unwrap();
+    }
+    run(&mut conn, "DROP ROLE databug_role_group", 10).await.unwrap();
+    run(&mut conn, "DROP SCHEMA databug_roles CASCADE", 10).await.unwrap();
 }

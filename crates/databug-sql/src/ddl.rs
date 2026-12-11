@@ -464,7 +464,7 @@ pub fn exec_template(d: Dialect, schema: &str, name: &str, kind: ObjectKind, par
     if !is_proc && !is_fn {
         return None;
     }
-    if matches!(d, Dialect::Sqlite | Dialect::Mongo | Dialect::Redis) {
+    if matches!(d, Dialect::Sqlite | Dialect::Mongo | Dialect::Redis | Dialect::PartiQl | Dialect::Athena) {
         return None;
     }
     if is_fn {
@@ -531,7 +531,7 @@ mod tests {
     fn table() -> TableInfo {
         let mut t = TableInfo::new("items", ObjectKind::Table);
         t.columns = vec![col("id", "integer", false, true), col("name", "text", true, false), col("qty", "integer", true, false)];
-        t.indexes = vec![IndexInfo { name: "items_pkey".into(), columns: vec!["id".into()], unique: true, primary: true }];
+        t.indexes = vec![IndexInfo { detail: String::new(), name: "items_pkey".into(), columns: vec!["id".into()], unique: true, primary: true }];
         t
     }
 
@@ -619,7 +619,7 @@ mod tests {
     fn index_changes() {
         let t = table();
         let mut idx = t.indexes.clone();
-        idx.push(IndexInfo { name: "items_name".into(), columns: vec!["name".into()], unique: false, primary: false });
+        idx.push(IndexInfo { detail: String::new(), name: "items_name".into(), columns: vec!["name".into()], unique: false, primary: false });
         let s = alter_table(Dialect::MsSql, "dbo", &t, "items", &edits(&t), &idx, &[]);
         assert_eq!(s[0].sql, "CREATE INDEX items_name ON dbo.items (name)");
     }

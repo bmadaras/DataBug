@@ -127,7 +127,7 @@ async fn questdb_introspect(c: &mut PgConn) -> anyhow::Result<Catalog> {
             for col in cols {
                 let cname = cell(&col, ci);
                 if ix.map(|i| crate::truthy(col.get(i).and_then(|v| v.as_deref()))).unwrap_or(false) {
-                    t.indexes.push(IndexInfo { name: format!("{cname}_idx"), columns: vec![cname.clone()], unique: false, primary: false });
+                    t.indexes.push(IndexInfo { detail: String::new(), name: format!("{cname}_idx"), columns: vec![cname.clone()], unique: false, primary: false });
                 }
                 let designated = des.map(|i| crate::truthy(col.get(i).and_then(|v| v.as_deref()))).unwrap_or(false);
                 // the designated timestamp orders the table and can't be NULL

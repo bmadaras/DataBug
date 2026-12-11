@@ -423,6 +423,29 @@ pub struct Diagnostic {
     pub severity: Severity,
 }
 
+/// Athena bills by bytes scanned: a SELECT on a partitioned table whose
+/// WHERE never mentions a partition key reads every partition.
+fn unpartitioned_reads(stmt: &str, base: usize, refs: &[TableRef], cat: &Catalog, out: &mut Vec<Diagnostic>) {
+    let toks = significant(&tokenize(stmt, Dialect::Athena));
+    if !toks.first().is_some_and(|t| t.is_kw(stmt, "SELECT") || t.is_kw(stmt, "WITH")) {
+        return;
+    }
+    let filtered: std::collections::HashSet<String> = match toks.iter().position(|t| t.is_kw(stmt, "WHERE")) {
+        Some(w) => toks[w..].iter().filter(|t| t.is_name()).map(|t| unquote(t.text(stmt)).to_lowercase()).collect(),
+        None => Default::default(),
+    };
+    for r in refs.iter().filter(|r| !r.is_cte) {
+        let Some(keys) = cat.find_table(r.schema.as_deref(), &r.name).and_then(|t| t.indexes.iter().find(|i| i.name == "partitions")) else { continue };
+        if !keys.columns.iter().any(|k| filtered.contains(&k.to_lowercase())) {
+            out.push(Diagnostic {
+                range: base + r.span.start..base + r.span.end,
+                message: format!("Reads every partition of '{}' (Athena bills by data scanned): filter on {}", r.name, keys.columns.join(" or ")),
+                severity: Severity::Warning,
+            });
+        }
+    }
+}
+
 /// Inspections over a whole script: unknown tables and columns (when a
 /// catalog is loaded) and risky statements.
 pub fn inspect(src: &str, catalog: Option<&Catalog>, dialect: Dialect) -> Vec<Diagnostic> {
@@ -443,7 +466,15 @@ pub fn inspect(src: &str, catalog: Option<&Catalog>, dialect: Dialect) -> Vec<Di
         if cat.schemas.is_empty() {
             continue;
         }
+        if dialect == Dialect::PartiQl {
+            // `"t"."index"` isn't schema.table, and a.b is a map path, not alias.column
+            crate::partiql::inspect_statement(stmt, base, cat, &mut out);
+            continue;
+        }
         let refs = table_refs(stmt, dialect);
+        if dialect == Dialect::Athena {
+            unpartitioned_reads(stmt, base, &refs, cat, &mut out);
+        }
         let creating = classify(stmt, dialect) == StatementKind::Ddl;
         for r in &refs {
             // another database (db.schema.table): its schema isn't loaded here
@@ -824,5 +855,25 @@ mod tests {
         assert_eq!(name_at(src, src.len() - 2, Dialect::Postgres), Some((Some("public".into()), "Orders".into())));
         assert_eq!(name_at(src, src.find(", x").unwrap() + 2, Dialect::MsSql), Some((None, "x".into())));
         assert_eq!(name_at(src, src.find("= 1").unwrap() + 2, Dialect::MsSql), None);
+    }
+}
+
+#[cfg(test)]
+mod athena_tests {
+    use super::*;
+    use databug_core::{ColumnInfo, IndexInfo, ObjectKind, SchemaInfo, TableInfo};
+
+    #[test]
+    fn partitioned_tables_want_a_partition_filter() {
+        let mut t = TableInfo::new("events", ObjectKind::Table);
+        for c in ["user_id", "dt"] {
+            t.columns.push(ColumnInfo { name: c.into(), data_type: "string".into(), nullable: true, primary_key: false, default: None });
+        }
+        t.indexes.push(IndexInfo { name: "partitions".into(), columns: vec!["dt".into()], unique: false, primary: false, detail: String::new() });
+        let cat = Catalog { schemas: vec![SchemaInfo { name: "logs".into(), tables: vec![t], ..Default::default() }], default_schema: "logs".into(), ..Default::default() };
+        let warn = |sql: &str| inspect(sql, Some(&cat), Dialect::Athena).into_iter().any(|d| d.message.contains("every partition"));
+        assert!(warn("SELECT * FROM events WHERE user_id = 'u1'"));
+        assert!(warn("SELECT count(*) FROM events"));
+        assert!(!warn("SELECT * FROM events WHERE dt = '2026-12-01' AND user_id = 'u1'"));
     }
 }

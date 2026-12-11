@@ -23,6 +23,8 @@ pub struct ConnDialog {
     pub default_schema: String,
     /// Open the engine list on the next frame.
     pub open_engines: bool,
+    /// Sign in with an AWS Secrets Manager secret instead of a password.
+    pub secret: SecretPicker,
 }
 
 pub enum DialogOutcome {
@@ -34,7 +36,8 @@ pub enum DialogOutcome {
 impl ConnDialog {
     pub fn new(cfg: ConnectionConfig, password: String, is_new: bool) -> Self {
         let ssh_draft = cfg.ssh.clone().unwrap_or_default();
-        ConnDialog { cfg, password, ssh_secret: String::new(), ssh_draft, is_new, test: None, test_rx: None, error: None, known_schemas: Vec::new(), default_schema: String::new(), open_engines: false }
+        let secret = SecretPicker { on: !cfg.password_secret.trim().is_empty(), ..Default::default() };
+        ConnDialog { cfg, password, ssh_secret: String::new(), ssh_draft, is_new, test: None, test_rx: None, error: None, known_schemas: Vec::new(), default_schema: String::new(), open_engines: false, secret }
     }
 
     fn select_kind(&mut self, kind: DbKind) {
@@ -112,6 +115,34 @@ impl ConnDialog {
                                 ui.end_row();
                             }
                         }
+                        DbKind::Athena => {
+                            field(ui, "Region");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.region).hint_text("us-east-1, or leave empty to use the profile's"), 380.0);
+                            ui.end_row();
+                            field(ui, "AWS profile");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.user).hint_text("default; SSO and role profiles work too"), 380.0);
+                            ui.end_row();
+                            field(ui, "Workgroup");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.workgroup).hint_text("primary"), 380.0);
+                            ui.end_row();
+                            field(ui, "S3 output");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.uri).hint_text("s3://bucket/athena-results/ (optional when the workgroup sets one)"), 380.0);
+                            ui.end_row();
+                            field(ui, "Database");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.database).hint_text("default"), 380.0);
+                            ui.end_row();
+                        }
+                        DbKind::DynamoDb => {
+                            field(ui, "Region");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.database).hint_text("us-east-1, or leave empty to use the profile's"), 380.0);
+                            ui.end_row();
+                            field(ui, "AWS profile");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.user).hint_text("default; SSO and role profiles work too"), 380.0);
+                            ui.end_row();
+                            field(ui, "Endpoint");
+                            input(ui, p, egui::TextEdit::singleline(&mut self.cfg.uri).hint_text("optional, e.g. http://localhost:8000 for DynamoDB Local"), 380.0);
+                            ui.end_row();
+                        }
                         kind => {
                             if let Some(hint) = uri_hint(kind) {
                                 field(ui, if kind == DbKind::Oracle { "TNS / descriptor" } else { "URI" });
@@ -130,6 +161,9 @@ impl ConnDialog {
                                 ui.end_row();
                             }
                             let auth = if kind == DbKind::MsSql { self.cfg.ms_auth } else { MsAuth::SqlServer };
+                            if auth != MsAuth::WindowsIntegrated && kind != DbKind::InfluxDb {
+                                self.secret.rows(ui, p, &mut self.cfg, rt);
+                            }
                             if kind == DbKind::MsSql {
                                 field(ui, "Authentication");
                                 ui.horizontal(|ui| {
@@ -192,13 +226,15 @@ impl ConnDialog {
                                     };
                                     input(ui, p, egui::TextEdit::singleline(&mut self.cfg.user).hint_text(user_hint), 380.0);
                                     ui.end_row();
-                                    field(ui, if influx && self.cfg.user.is_empty() { "API token" } else { "Password" });
-                                    field_row(ui, |ui| {
-                                        input(ui, p, egui::TextEdit::singleline(&mut self.password).password(true), 220.0);
-                                        ui.add_space(8.0);
-                                        ui.label(RichText::new("Saved in the system keychain").size(11.5).color(p.faint));
-                                    });
-                                    ui.end_row();
+                                    if !self.secret.on {
+                                        field(ui, if influx && self.cfg.user.is_empty() { "API token" } else { "Password" });
+                                        field_row(ui, |ui| {
+                                            input(ui, p, egui::TextEdit::singleline(&mut self.password).password(true), 220.0);
+                                            ui.add_space(8.0);
+                                            ui.label(RichText::new("Saved in the system keychain").size(11.5).color(p.faint));
+                                        });
+                                        ui.end_row();
+                                    }
                                 }
                             }
                             if auth != MsAuth::SqlServer && !windows_ok {
@@ -298,6 +334,7 @@ impl ConnDialog {
                 ui.horizontal(|ui| {
                     let testing = self.test_rx.is_some();
                     if ui.add_enabled(!testing, egui::Button::new("Test connection")).clicked() {
+                        self.secret.apply(&mut self.cfg);
                         let cfg = self.cfg.clone();
                         let pw = self.password.clone();
                         let ssh = self.ssh_secret.clone();
@@ -321,6 +358,10 @@ impl ConnDialog {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let save = ui.add(egui::Button::new(RichText::new("Save").color(egui::Color32::WHITE)).fill(p.accent));
                         if save.clicked() {
+                            self.secret.apply(&mut self.cfg);
+                            if self.secret.on {
+                                self.password.clear();
+                            }
                             if let Some(e) = self.validate() {
                                 self.error = Some(e);
                             } else {
@@ -383,6 +424,8 @@ impl ConnDialog {
     fn default_name(&self) -> String {
         match self.cfg.kind {
             k @ (DbKind::Sqlite | DbKind::DuckDb) => std::path::Path::new(&self.cfg.path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| k.label().into()),
+            DbKind::Athena => format!("Athena {}", if self.cfg.region.trim().is_empty() { self.cfg.workgroup.trim() } else { self.cfg.region.trim() }).trim().to_string(),
+            DbKind::DynamoDb => format!("DynamoDB {}", if self.cfg.database.trim().is_empty() { self.cfg.user.trim() } else { self.cfg.database.trim() }).trim().to_string(),
             _ if !self.cfg.database.is_empty() => format!("{}@{}", self.cfg.database, if self.cfg.host.is_empty() { "localhost" } else { &self.cfg.host }),
             k => format!("{}@{}", k.label(), if self.cfg.host.is_empty() { "localhost" } else { &self.cfg.host }),
         }
@@ -488,9 +531,13 @@ impl ConnDialog {
             DbKind::MongoDb if self.cfg.uri.contains('@') && self.cfg.uri.split('@').next().map(|s| s.contains(':') && s.matches(':').count() > 1).unwrap_or(false) => {
                 Some("Put the password in the Password field, not the URI, so it stays out of the config file".into())
             }
-            DbKind::Sqlite | DbKind::DuckDb | DbKind::MongoDb => None,
+            DbKind::DynamoDb if !self.cfg.uri.trim().is_empty() && !self.cfg.uri.starts_with("http://") && !self.cfg.uri.starts_with("https://") => Some("The endpoint should start with http:// or https://".into()),
+            DbKind::Athena if !self.cfg.uri.trim().is_empty() && !self.cfg.uri.trim().starts_with("s3://") => Some("The S3 output location should start with s3://".into()),
+            DbKind::Sqlite | DbKind::DuckDb | DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena => None,
             DbKind::CouchDb | DbKind::InfluxDb | DbKind::ClickHouse | DbKind::Oracle if !self.cfg.uri.trim().is_empty() => None,
-            _ if self.cfg.host.trim().is_empty() => Some("Enter a host".into()),
+            _ if self.secret.on && self.cfg.password_secret.trim().is_empty() => Some("Choose the AWS secret to sign in with".into()),
+            // the secret may hold the host
+            _ if self.cfg.host.trim().is_empty() && !self.secret.on => Some("Enter a host".into()),
             DbKind::MsSql if self.cfg.ms_auth == MsAuth::WindowsCredentials && !self.cfg.user.contains('\\') && !self.cfg.user.contains('@') => {
                 Some("Enter the Windows account as DOMAIN\\user or user@example.com".into())
             }
@@ -552,7 +599,9 @@ fn engine_note(kind: DbKind) -> Option<&'static str> {
         DbKind::Cassandra => Some("Runs CQL. Keyspaces appear as schemas."),
         DbKind::ClickHouse => Some("Connects over HTTP (8123, or 8443 with SSL Require for ClickHouse Cloud). Databases appear as schemas."),
         DbKind::QuestDb => Some("Connects to QuestDB's PostgreSQL port (8812 by default)."),
-        DbKind::Redis => Some("Runs Redis commands, one per line, as in redis-cli: HGETALL user:1"),
+        DbKind::Redis => Some("Runs Redis commands, one per line, as in redis-cli: HGETALL user:1. Works with Valkey too."),
+        DbKind::Athena => Some("Signs in with your AWS credentials, like the AWS CLI; DataBug stores none. Databases in the data catalog appear as schemas. Athena bills by data scanned: filter on partition keys."),
+        DbKind::DynamoDb => Some("Signs in with your AWS credentials (profiles, SSO, environment, IAM role); DataBug stores none. Runs PartiQL. Filter on a partition key: a query without one reads, and bills, the whole table."),
         _ => None,
     }
 }
@@ -718,4 +767,173 @@ fn port_input(ui: &mut egui::Ui, p: &Palette, port: &mut u16) {
         ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, c), egui::StrokeKind::Inside);
     }
     out.inner.on_hover_text("Port (1–65535)");
+}
+
+/// "Sign in with: AWS Secrets Manager": the secret's name or ARN, a list of
+/// the secrets the profile can see, and *Check secret*, which reads it and
+/// shows where each field was found (never the password) so a secret with
+/// its own layout can be mapped field by field.
+#[derive(Default)]
+pub struct SecretPicker {
+    pub on: bool,
+    list_rx: Option<mpsc::Receiver<Result<Vec<databug_drivers::SecretEntry>, String>>>,
+    list: Option<Result<Vec<databug_drivers::SecretEntry>, String>>,
+    browsing: bool,
+    filter: String,
+    check_rx: Option<mpsc::Receiver<Result<databug_drivers::SecretCheck, String>>>,
+    check: Option<Result<databug_drivers::SecretCheck, String>>,
+}
+
+impl SecretPicker {
+    /// Password sign-in forgets any secret settings.
+    pub fn apply(&self, cfg: &mut ConnectionConfig) {
+        if !self.on {
+            cfg.password_secret.clear();
+            cfg.secret_map.clear();
+        }
+    }
+
+    fn start_check(&mut self, cfg: &ConnectionConfig, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let (cfg, ctx) = (cfg.clone(), ctx.clone());
+        rt.spawn(async move {
+            let _ = tx.send(databug_drivers::check_secret(&cfg).await.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.check_rx = Some(rx);
+    }
+
+    fn rows(&mut self, ui: &mut egui::Ui, p: &Palette, cfg: &mut ConnectionConfig, rt: &tokio::runtime::Handle) {
+        if let Some(r) = self.list_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.list = Some(r);
+            self.list_rx = None;
+        }
+        if let Some(r) = self.check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.check = Some(r);
+            self.check_rx = None;
+        }
+        label_cell(ui, p, "Sign in with");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.on, false, "Password");
+            ui.selectable_value(&mut self.on, true, "AWS Secrets Manager").on_hover_text("Read the user and password from a secret each time DataBug connects; nothing is stored");
+        });
+        ui.end_row();
+        if !self.on {
+            return;
+        }
+        label_cell(ui, p, "AWS profile");
+        input(ui, p, egui::TextEdit::singleline(&mut cfg.aws_profile).hint_text("default"), 380.0);
+        ui.end_row();
+        label_cell(ui, p, "Secret region");
+        input(ui, p, egui::TextEdit::singleline(&mut cfg.region).hint_text("the profile's region (or the one in the ARN)"), 380.0);
+        ui.end_row();
+        label_cell(ui, p, "Secret");
+        field_row(ui, |ui| {
+            if input(ui, p, egui::TextEdit::singleline(&mut cfg.password_secret).hint_text("name or ARN"), 296.0).changed() {
+                self.check = None;
+            }
+            if ui.add(egui::Button::new("Browse…").min_size(egui::vec2(76.0, FIELD_H))).clicked() {
+                self.browsing = !self.browsing;
+                if self.browsing && self.list.is_none() && self.list_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    let (profile, region, ctx) = (cfg.aws_profile.clone(), cfg.region.clone(), ui.ctx().clone());
+                    rt.spawn(async move {
+                        let _ = tx.send(databug_drivers::list_secrets(&profile, &region).await.map_err(|e| format!("{e:#}")));
+                        ctx.request_repaint();
+                    });
+                    self.list_rx = Some(rx);
+                }
+            }
+        });
+        ui.end_row();
+        if self.browsing {
+            ui.label("");
+            ui.vertical(|ui| match &self.list {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Listing secrets…").color(p.muted));
+                    });
+                }
+                Some(Err(e)) => crate::theme::error_text(ui, p, e, 12.0),
+                Some(Ok(list)) => {
+                    input(ui, p, egui::TextEdit::singleline(&mut self.filter).hint_text("Filter secrets"), 380.0);
+                    egui::ScrollArea::vertical().id_salt("secrets").max_height(150.0).show(ui, |ui| {
+                        let f = self.filter.to_lowercase();
+                        for s in list.iter().filter(|s| f.is_empty() || s.name.to_lowercase().contains(&f) || s.description.to_lowercase().contains(&f)) {
+                            let r = ui.selectable_label(cfg.password_secret == s.arn, &s.name);
+                            let r = if s.description.is_empty() { r } else { r.on_hover_text(&s.description) };
+                            if r.clicked() {
+                                cfg.password_secret = s.arn.clone();
+                                self.browsing = false;
+                                self.check = None;
+                            }
+                        }
+                        if list.is_empty() {
+                            ui.label(RichText::new("No secrets in this region").color(p.faint));
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+        }
+        ui.label("");
+        ui.horizontal(|ui| {
+            let busy = self.check_rx.is_some();
+            if ui.add_enabled(!busy && !cfg.password_secret.trim().is_empty(), egui::Button::new("Check secret")).on_hover_text("Read the secret and show where the user, password, host, port and database are (the password is never shown)").clicked() {
+                self.start_check(cfg, rt, ui.ctx());
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        ui.end_row();
+        let Some(check) = &self.check else { return };
+        let check = match check {
+            Err(e) => {
+                ui.label("");
+                crate::theme::error_text(ui, p, e, 12.0);
+                ui.end_row();
+                return;
+            }
+            Ok(c) => c.clone(),
+        };
+        let mut remap = false;
+        for f in databug_core::secret::FIELDS {
+            label_cell(ui, p, &format!("  {f}"));
+            field_row(ui, |ui| {
+                let current = cfg.secret_map.get(f).cloned().unwrap_or_default();
+                egui::ComboBox::from_id_salt(("secret-map", f)).width(170.0).selected_text(if current.is_empty() { "automatic".to_string() } else { current.clone() }).show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_empty(), "automatic").clicked() {
+                        cfg.secret_map.remove(f);
+                        remap = true;
+                    }
+                    for path in &check.paths {
+                        if ui.selectable_label(&current == path, path).clicked() {
+                            cfg.secret_map.insert(f.to_string(), path.clone());
+                            remap = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let at = check.found_at.get(f);
+                let shown = match f {
+                    "password" => check.password_len.map(|n| format!("found ({n} characters)")),
+                    "user" => check.user.clone(),
+                    "host" => check.host.clone(),
+                    "port" => check.port.map(|p| p.to_string()),
+                    _ => check.database.clone(),
+                };
+                match (shown, at) {
+                    (Some(v), Some(at)) => ui.label(RichText::new(format!("{v}  ·  {at}")).size(12.0).color(p.muted)),
+                    _ if f == "password" => ui.label(RichText::new("not found: choose its key").size(12.0).color(p.danger)),
+                    _ => ui.label(RichText::new("not in the secret: uses the field above").size(12.0).color(p.faint)),
+                };
+            });
+            ui.end_row();
+        }
+        if remap {
+            self.start_check(cfg, rt, ui.ctx());
+        }
+    }
 }

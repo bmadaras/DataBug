@@ -12,7 +12,8 @@ use databug_core::{DbObject, Dialect, ObjectKind, TableInfo};
 /// Whether *Drop…* is offered for objects of this kind on this dialect.
 pub fn droppable(d: Dialect, kind: ObjectKind) -> bool {
     use ObjectKind::*;
-    if matches!(d, Dialect::Mongo | Dialect::Redis) {
+    // Athena's DDL is Hive's (backtick names), not its SQL
+    if matches!(d, Dialect::Mongo | Dialect::Redis | Dialect::PartiQl | Dialect::Athena) {
         return false;
     }
     match kind {

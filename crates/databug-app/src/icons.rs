@@ -28,6 +28,8 @@ pub fn engine_color(kind: DbKind) -> Color32 {
         DbKind::H2 => Color32::from_rgb(0x5C, 0x6B, 0x7A),
         DbKind::Redis => Color32::from_rgb(0xD8, 0x2C, 0x20),
         DbKind::ClickHouse => Color32::from_rgb(0xC9, 0x9F, 0x00),
+        DbKind::DynamoDb => Color32::from_rgb(0x40, 0x53, 0xD6),
+        DbKind::Athena => Color32::from_rgb(0x8C, 0x4F, 0xFF),
     }
 }
 
@@ -51,6 +53,8 @@ fn monogram(kind: DbKind) -> &'static str {
         DbKind::H2 => "H2",
         DbKind::Redis => "Rd",
         DbKind::ClickHouse => "Ch",
+        DbKind::DynamoDb => "Dy",
+        DbKind::Athena => "At",
     }
 }
 
@@ -74,13 +78,15 @@ pub fn file_stem(kind: DbKind) -> &'static str {
         DbKind::H2 => "h2",
         DbKind::Redis => "redis",
         DbKind::ClickHouse => "clickhouse",
+        DbKind::DynamoDb => "dynamodb",
+        DbKind::Athena => "athena",
     }
 }
 
 /// Logos compiled into the binary; a file of the same name in the `logos`
 /// folder next to the app replaces them. Where each one comes from, and its
 /// license, is in `assets/logos/SOURCES.md`.
-const BUILT_IN: [(DbKind, &str, &[u8]); 18] = [
+const BUILT_IN: [(DbKind, &str, &[u8]); 20] = [
     (DbKind::Postgres, "postgresql.svg", include_bytes!("../assets/logos/postgresql.svg")),
     (DbKind::MySql, "mysql.svg", include_bytes!("../assets/logos/mysql.svg")),
     (DbKind::MsSql, "sqlserver.png", include_bytes!("../assets/logos/sqlserver.png")),
@@ -99,6 +105,8 @@ const BUILT_IN: [(DbKind, &str, &[u8]); 18] = [
     (DbKind::H2, "h2.svg", include_bytes!("../assets/logos/h2.svg")),
     (DbKind::Redis, "redis.svg", include_bytes!("../assets/logos/redis.svg")),
     (DbKind::ClickHouse, "clickhouse.svg", include_bytes!("../assets/logos/clickhouse.svg")),
+    (DbKind::DynamoDb, "dynamodb.svg", include_bytes!("../assets/logos/dynamodb.svg")),
+    (DbKind::Athena, "athena.svg", include_bytes!("../assets/logos/athena.svg")),
 ];
 
 /// Logo images found on disk, by engine.

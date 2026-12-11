@@ -182,7 +182,7 @@ impl DbConnection for LiteConn {
                     }
                     if !pk_cols.is_empty() {
                         pk_cols.sort();
-                        extras.indexes.push((db.clone(), name.clone(), IndexInfo { name: format!("{name}_pkey"), columns: pk_cols.into_iter().map(|p| p.1).collect(), unique: true, primary: true }));
+                        extras.indexes.push((db.clone(), name.clone(), IndexInfo { detail: String::new(), name: format!("{name}_pkey"), columns: pk_cols.into_iter().map(|p| p.1).collect(), unique: true, primary: true }));
                     }
                     // indexes
                     let mut st = c.prepare(&format!("PRAGMA {}.index_list({})", qi(db), qi(&name)))?;
@@ -193,7 +193,7 @@ impl DbConnection for LiteConn {
                         }
                         let mut st = c.prepare(&format!("PRAGMA {}.index_info({})", qi(db), qi(&iname)))?;
                         let cols: Vec<String> = st.query_map([], |r| r.get::<_, Option<String>>(2))?.filter_map(|r| r.ok().flatten()).collect();
-                        extras.indexes.push((db.clone(), name.clone(), IndexInfo { name: iname, columns: cols, unique: unique == 1, primary: false }));
+                        extras.indexes.push((db.clone(), name.clone(), IndexInfo { detail: String::new(), name: iname, columns: cols, unique: unique == 1, primary: false }));
                     }
                     // foreign keys: (id, seq, table, from, to, on_update, on_delete, match)
                     let mut st = c.prepare(&format!("PRAGMA {}.foreign_key_list({})", qi(db), qi(&name)))?;

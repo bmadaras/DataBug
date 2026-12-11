@@ -63,6 +63,8 @@ fn dialect_functions(d: Dialect) -> &'static [&'static str] {
         Dialect::MySql => &["IFNULL", "GROUP_CONCAT", "DATE_FORMAT", "DATEDIFF", "JSON_EXTRACT", "CURDATE"],
         Dialect::MsSql => &["GETDATE", "ISNULL", "DATEADD", "DATEDIFF", "FORMAT", "STRING_AGG", "TRY_CAST", "SYSDATETIME"],
         Dialect::Sqlite => &["IFNULL", "GROUP_CONCAT", "DATE", "DATETIME", "STRFTIME", "JSON_EXTRACT"],
+        Dialect::Athena => &["DATE_TRUNC", "DATE_ADD", "DATE_DIFF", "DATE_FORMAT", "FROM_ISO8601_TIMESTAMP", "FROM_UNIXTIME", "TO_UNIXTIME", "APPROX_DISTINCT", "APPROX_PERCENTILE", "ARRAY_AGG", "MAP_AGG", "TRY_CAST", "REGEXP_LIKE", "REGEXP_EXTRACT", "JSON_EXTRACT_SCALAR", "ELEMENT_AT", "CARDINALITY", "UNNEST", "SPLIT_PART"],
+        Dialect::PartiQl => &["begins_with", "contains", "attribute_exists", "attribute_not_exists", "attribute_type", "size", "EXISTS", "MISSING"],
         Dialect::Mongo | Dialect::Redis | Dialect::ClickHouse => &[],
     }
 }
@@ -178,6 +180,13 @@ pub fn complete_in(src: &str, cursor: usize, catalog: Option<&Catalog>, others: 
         let q_tok = before.len().checked_sub(2).and_then(|i| before.get(i)).filter(|t| t.is_name() || t.kind == TokKind::Keyword);
         if let (Some(q_tok), Some(cat)) = (q_tok, catalog) {
             let q = unquote(q_tok.text(stmt));
+            // DynamoDB: "table".<index>
+            if let Some(t) = cat.find_table(None, &q).filter(|_| dialect == Dialect::PartiQl) {
+                for i in t.indexes.iter().filter(|i| !i.primary) {
+                    b.add(&i.name, quote(&i.name), &i.detail, ItemKind::Table, 60);
+                }
+                return finish(b, stmt_start + word_start..stmt_start + word_end, prefix);
+            }
             // schema qualifier before the qualifier? (schema.table.col)
             let q2 = before.len().checked_sub(4).and_then(|i| {
                 let d = before.get(i + 1)?;
@@ -337,6 +346,16 @@ pub fn complete_in(src: &str, cursor: usize, catalog: Option<&Catalog>, others: 
     if let Some(cat) = catalog {
         let multi = refs.iter().filter(|r| !r.is_cte).count() > 1;
         for r in refs.iter().filter(|r| !r.is_cte) {
+            // DynamoDB: the key of the table or index read comes first, since
+            // only = or IN on its partition key avoids a full scan
+            if let Some((t, ix)) = crate::partiql::target(cat, r).filter(|_| dialect == Dialect::PartiQl) {
+                let on = ix.map(|i| format!("index {}", i.name)).unwrap_or_else(|| "table key".into());
+                for (n, k) in crate::partiql::key_of(t, ix).iter().enumerate() {
+                    b.add(k, quote(k), format!("{} · {on}", if n == 0 { "partition key" } else { "sort key" }), ItemKind::Column, 200 - 10 * n as i32);
+                }
+                add_columns(&mut b, t, None, 60, &quote);
+                continue;
+            }
             if let Some(t) = cat.find_table(r.schema.as_deref(), &r.name) {
                 let qual = if multi { Some(r.alias.clone().unwrap_or_else(|| r.name.clone())) } else { None };
                 add_columns(&mut b, t, qual.as_deref(), 60, &quote);

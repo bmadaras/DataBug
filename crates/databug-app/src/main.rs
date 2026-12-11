@@ -3,8 +3,10 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod assembly_dialog;
+mod aws_discovery;
 mod backdrop;
 mod compare;
 mod csv_import;
@@ -12,10 +14,12 @@ mod er;
 mod explorer;
 mod icons;
 mod rename_dialog;
+mod roles_view;
 mod table_editor;
 mod dialogs;
 mod docview;
 mod drop_dialog;
+mod restore;
 mod editor;
 mod grid;
 mod params_dialog;

@@ -391,7 +391,7 @@ impl DbConnection for CouchConn {
                     for ix in v.get("indexes").and_then(|r| r.as_array()).into_iter().flatten() {
                         let fields: Vec<String> = ix.pointer("/def/fields").and_then(|f| f.as_array()).into_iter().flatten().filter_map(|f| f.as_object().and_then(|o| o.keys().next().cloned())).collect();
                         let special = ix.get("type").and_then(|t| t.as_str()) == Some("special");
-                        t.indexes.push(IndexInfo { name: ix.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(), columns: if special { vec!["_id".into()] } else { fields }, unique: special, primary: special });
+                        t.indexes.push(IndexInfo { detail: String::new(), name: ix.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(), columns: if special { vec!["_id".into()] } else { fields }, unique: special, primary: special });
                     }
                 }
             }

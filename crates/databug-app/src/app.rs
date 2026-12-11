@@ -9,6 +9,7 @@ use crate::explorer::{Action, CatalogView, DbList, ExplorerCtx, ExplorerState};
 use crate::icons::Logos;
 use crate::assembly_dialog::{AssemblyDialog, AssemblyOutcome};
 use crate::drop_dialog::{DropDialog, DropOutcome, DropTarget};
+use crate::restore::{RestoreDialog, RestoreOutcome};
 use crate::rename_dialog::{RenameDialog, RenameOutcome};
 use crate::table_editor::{EditorOutcome, TableEditor};
 use crate::editor::Editor;
@@ -121,6 +122,8 @@ struct Tab {
     saved_version: Option<u64>,
     /// Last entered query parameter values for this tab.
     param_values: HashMap<String, String>,
+    /// The last failed statement, for Claude to fix.
+    fix: Option<crate::ai::Fix>,
 }
 
 impl Tab {
@@ -140,6 +143,7 @@ struct CatalogEntry {
 enum Tool {
     Er(ErView),
     Compare(Box<CompareView>),
+    Roles(Box<crate::roles_view::RolesView>),
 }
 
 /// Object definitions that arrived from a metadata session, by request id.
@@ -263,9 +267,12 @@ pub struct DataBugApp {
     rename: Option<RenameDialog>,
     /// The explorer's Drop… confirmation.
     drop: Option<DropDialog>,
+    restore: Option<RestoreDialog>,
+    aws_add: Option<crate::aws_discovery::AwsDiscovery>,
     /// SQL Server: New assembly, or an assembly's Properties.
     assembly: Option<AssemblyDialog>,
     params: Option<ParamsDialog>,
+    ask: Option<crate::ai::AskDialog>,
     pending_sources: HashMap<u64, SourcePurpose>,
     dialog: Option<ConnDialog>,
     editing_conn: Option<String>,
@@ -417,6 +424,24 @@ pub fn ddl(dialect: Dialect, schema: &str, t: &TableInfo) -> String {
     if dialect == Dialect::Mongo {
         let fields: Vec<String> = t.columns.iter().map(|c| format!("//   {}: {}", c.name, c.data_type)).collect();
         return format!("// Collection {} — fields seen in a sample of documents:\n{}\ndb.{}.find({{}}).limit(20)", t.name, fields.join("\n"), t.name);
+    }
+    if dialect == Dialect::Athena {
+        let q = |s: &str| dialect.quote_ident(s);
+        let cols: Vec<String> = t.columns.iter().map(|c| format!("--   {} {}", c.name, c.data_type)).collect();
+        let parts = t.indexes.iter().find(|i| i.name == "partitions").map(|i| format!("-- Partitioned by {}: filter on it to scan less\n", i.columns.join(", "))).unwrap_or_default();
+        let what = if t.kind == databug_core::ObjectKind::View { "VIEW" } else { "TABLE" };
+        return format!("-- {} {}.{}\n{}\n{parts}SHOW CREATE {what} {}.{}", what.to_lowercase(), schema, t.name, cols.join("\n"), q(schema), q(&t.name));
+    }
+    if dialect == Dialect::PartiQl {
+        let q = |s: &str| dialect.quote_ident(s);
+        let mut out = format!("-- DynamoDB table {} · {} attributes seen\n-- Keys and indexes (filter on a partition key with = or IN, or the query reads the whole table):\n", t.name, t.columns.len());
+        for i in &t.indexes {
+            out.push_str(&format!("--   {} · {}\n", if i.primary { "table" } else { &i.name }, i.detail));
+        }
+        let ix = t.indexes.iter().find(|i| i.primary);
+        let (from, pk) = (q(&t.name), ix.and_then(|i| i.columns.first()).map(|c| q(c)).unwrap_or_else(|| "pk".into()));
+        out.push_str(&format!("SELECT * FROM {from} WHERE {pk} = ?"));
+        return out;
     }
     databug_sql::ddl::script(dialect, &databug_sql::ddl::create_table(dialect, schema, t))
 }
@@ -752,8 +777,11 @@ impl DataBugApp {
             csv: None,
             rename: None,
             drop: None,
+            restore: None,
+            aws_add: None,
             assembly: None,
             params: None,
+            ask: None,
             pending_sources: HashMap::new(),
             dialog: None,
             editing_conn: None,
@@ -1021,6 +1049,7 @@ impl DataBugApp {
             bottom: BottomTab::Output,
             output: Vec::new(),
             plan: None,
+            fix: None,
             running: None,
             manual_tx: false,
             in_tx: false,
@@ -1060,6 +1089,7 @@ impl DataBugApp {
             bottom: BottomTab::Output,
             output: Vec::new(),
             plan: None,
+            fix: None,
             running: None,
             manual_tx: false,
             in_tx: false,
@@ -1434,6 +1464,7 @@ impl DataBugApp {
             self.tabs[ti].session = Some(s);
         }
         let d = cfg.kind.dialect();
+        let kind_tx = cfg.kind.supports_transactions();
         let limit = self.settings.row_limit;
         let tab = &mut self.tabs[ti];
         if let Some(analyze) = explain {
@@ -1445,13 +1476,14 @@ impl DataBugApp {
             return;
         }
         // manual transaction mode: open a transaction before the first change
-        if tab.manual_tx && !tab.in_tx && (tab.caps.transactions || !matches!(d, Dialect::Mongo | Dialect::Redis)) && stmts.iter().any(|(s, _)| classify(s, d).modifies()) {
+        if tab.manual_tx && !tab.in_tx && kind_tx && stmts.iter().any(|(s, _)| classify(s, d).modifies()) {
             let r = stmts[0].1.start..stmts[0].1.start;
             stmts.insert(0, (d.begin_sql().to_string(), r));
         }
         if edit_refresh.is_none() {
             tab.results.clear();
             tab.plan = None;
+            tab.fix = None;
         }
         let first = stmts.first().map(|s| s.1.start).unwrap_or(0);
         let last = stmts.last().map(|s| s.1.end).unwrap_or(0);
@@ -1504,9 +1536,54 @@ impl DataBugApp {
             self.attachment_arrived(req, result);
         }
         self.poll_compare(ctx);
+        self.pump_fixes(ctx);
+    }
+
+    /// Send failed statements waiting for Claude, and collect its answers.
+    fn pump_fixes(&mut self, ctx: &egui::Context) {
+        let auto_insert = self.settings.ai_auto_insert;
+        for ti in 0..self.tabs.len() {
+            let Some(fix) = self.tabs[ti].fix.as_mut() else { continue };
+            let arrived = fix.rx.is_some();
+            fix.poll();
+            if let Some(Ok((code, notes))) = fix.result.clone().filter(|_| auto_insert && arrived && fix.rx.is_none()) {
+                let tab = &mut self.tabs[ti];
+                if apply_fix(&mut tab.editor, tab.fix.as_ref().unwrap(), &code) {
+                    tab.fix = None;
+                    self.toast(auto_insert_toast("Claude replaced the failed statement", &notes));
+                }
+                // the statement changed since it ran: the card stays, to copy from
+                continue;
+            }
+            if !fix.pending {
+                continue;
+            }
+            fix.pending = false;
+            let (stmt, error) = (fix.stmt.clone(), fix.error.clone());
+            let conn_id = self.tabs[ti].conn_id.clone();
+            let Some(kind) = self.conn(&conn_id).map(|c| c.kind) else { continue };
+            let schema = self.tabs[ti].editor.schema().map(str::to_string);
+            // the tables the statement names; all of the schema when it names
+            // none that exist (a misspelt table is a common failure)
+            let ctx_text = self
+                .catalog(&conn_id)
+                .map(|c| {
+                    let sch = schema.clone().unwrap_or_else(|| c.default_schema.clone());
+                    let named = crate::ai::tables_in(c, &[&stmt]);
+                    if named.schemas.is_empty() { crate::ai::schema_context(c, &sch, kind) } else { crate::ai::schema_context(&named, &sch, kind) }
+                })
+                .unwrap_or_default();
+            let prompt = crate::ai::build_fix_prompt(kind, &ctx_text, &stmt, &error);
+            if let Some(fix) = self.tabs[ti].fix.as_mut() {
+                fix.rx = Some(crate::ai::start(prompt, ctx.clone()));
+                fix.result = None;
+            }
+        }
     }
 
     fn pump_inner(&mut self, sources_done: &mut SourcesDone, reload_virtuals: &mut Vec<String>) {
+        let claude = crate::ai::claude_path().is_some();
+        let auto_fix = self.settings.ai_on_error;
         while let Ok((sid, ev)) = self.rx.try_recv() {
             if sid & META_BIT != 0 {
                 let Some(conn_id) = self.meta.iter().find(|(_, s)| s.id == sid).map(|(k, _)| k.clone()) else { continue };
@@ -1678,6 +1755,9 @@ impl DataBugApp {
                             Some(e) => {
                                 run.had_error = true;
                                 tab.output.push(LogLine { at: now_hms(), kind: LogKind::Error, text: e.clone(), sql: Some(one_line(&sql, 200)) });
+                                if claude && crate::ai::worth_fixing(e) {
+                                    tab.fix = Some(crate::ai::Fix::new(sql.clone(), range.clone(), e.clone(), auto_fix));
+                                }
                                 tab.editor.error = (!range.is_empty()).then_some(range);
                                 tab.bottom = BottomTab::Output;
                             }
@@ -1730,7 +1810,7 @@ impl DataBugApp {
                             tab.editor.running = None;
                             match result {
                                 Ok(plan) => {
-                                    tab.plan = Some(PlanView::new(plan, run.analyze, elapsed));
+                                    tab.plan = Some(PlanView::new(plan, run.analyze, elapsed, run.stmts.first().map(|s| s.0.clone()).unwrap_or_default()));
                                     tab.bottom = BottomTab::Plan;
                                     tab.output.push(LogLine { at: now_hms(), kind: LogKind::Ok, text: format!("Plan ready in {}", fmt_duration(elapsed)), sql: None });
                                 }
@@ -2062,6 +2142,10 @@ impl DataBugApp {
                     t.editor.insert(&s);
                 }
             }
+            Action::AddFromAws => {
+                let region = std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION")).ok().or_else(|| self.rt.block_on(databug_drivers::profile_region("")));
+                self.aws_add = Some(crate::aws_discovery::AwsDiscovery::new(region));
+            }
             Action::NewConnection => {
                 let kind = databug_drivers::available().first().copied().unwrap_or(DbKind::Postgres);
                 self.dialog = Some(ConnDialog::new(ConnectionConfig::new(kind), String::new(), true));
@@ -2130,6 +2214,19 @@ impl DataBugApp {
                 let title = format!("ER · {}", schema);
                 self.open_tool(&id, title, Tool::Er(ErView::new(id.clone(), &s)));
             }
+            Action::UsersAndRoles(id) => {
+                // one tool tab per database: switch to it if it's open
+                if let Some(i) = self.tabs.iter().position(|t| matches!(&t.tool, Some(Tool::Roles(v)) if v.conn_id == id)) {
+                    self.active = i;
+                    return;
+                }
+                let Some(cfg) = self.conn(&id).cloned() else { return };
+                let pw = self.store.password(ConnectionConfig::base_id(&cfg.id));
+                let ssh = cfg.ssh.as_ref().and_then(|_| self.store.password(&databug_core::SshTunnel::secret_id(&cfg.id)));
+                let mut view = crate::roles_view::RolesView::new(cfg, pw, ssh, self.rt.handle().clone());
+                view.load(ctx);
+                self.open_tool(&id, "Users and roles".into(), Tool::Roles(Box::new(view)));
+            }
             Action::Compare(id, schema) => {
                 // default target: another connection of the same kind, else the same connection
                 let kind = self.conn(&id).map(|c| c.kind);
@@ -2142,6 +2239,21 @@ impl DataBugApp {
                 let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv", "tsv", "txt"]).add_filter("All files", &["*"]).pick_file() else { return };
                 let tables = self.catalog(&id).and_then(|c| c.schema(&schema)).map(|s| s.tables.clone()).unwrap_or_default();
                 self.csv = Some(CsvImport::new(id, schema, cfg.kind, path, tables, table));
+            }
+            Action::RestoreDump(id) => {
+                let Some(cfg) = self.conn(&id).cloned() else { return };
+                let db = cfg.effective_database();
+                let Some(exe) = crate::restore::pg_restore_path() else {
+                    self.restore = Some(RestoreDialog::new(id, cfg.name, db, cfg.production, std::path::PathBuf::new(), Err(crate::restore::INSTALL_HINT.into())));
+                    return;
+                };
+                let Some(path) = rfd::FileDialog::new().add_filter("pg_dump custom format", &["dump", "backup", "pgdump", "bak"]).add_filter("All files", &["*"]).pick_file() else { return };
+                let toc = match crate::restore::is_custom_dump(&path) {
+                    Ok(true) => crate::restore::list(&exe, &path),
+                    Ok(false) => Err("This isn't a custom-format dump (pg_dump -Fc). A plain .sql dump is a script: open it with File → Open .sql in a query console and run it.".into()),
+                    Err(e) => Err(format!("Couldn't read the file: {e}")),
+                };
+                self.restore = Some(RestoreDialog::new(id, cfg.name, db, cfg.production, path, toc));
             }
             Action::Rename(id, schema, target) => {
                 self.rename = Some(RenameDialog::new(id, schema, target, None));
@@ -2668,7 +2780,8 @@ impl DataBugApp {
     fn data_search_script(&self, conn_id: &str, query: &str) -> Option<String> {
         let cfg = self.conn(conn_id)?;
         let d = cfg.kind.dialect();
-        if matches!(d, Dialect::Mongo | Dialect::Redis) {
+        // DynamoDB: a LIKE over every table would scan, and bill, all of them
+        if matches!(d, Dialect::Mongo | Dialect::Redis | Dialect::PartiQl | Dialect::Athena) {
             return None;
         }
         let cat = self.catalog(conn_id)?;
@@ -3114,6 +3227,7 @@ impl DataBugApp {
             bottom: BottomTab::Output,
             output: Vec::new(),
             plan: None,
+            fix: None,
             running: None,
             manual_tx: false,
             in_tx: false,
@@ -3190,7 +3304,7 @@ impl DataBugApp {
     // ---------- UI ----------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || self.confirm.is_some() || self.console_delete.is_some() || self.table_editor.is_some() || self.csv.is_some() || self.rename.is_some() || self.drop.is_some() || self.params.is_some() {
+        if self.dialog.is_some() || self.confirm.is_some() || self.console_delete.is_some() || self.table_editor.is_some() || self.csv.is_some() || self.rename.is_some() || self.drop.is_some() || self.restore.is_some() || self.params.is_some() || self.ask.is_some() || self.aws_add.is_some() {
             return;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O))) {
@@ -3488,7 +3602,9 @@ impl DataBugApp {
                     actions.push(6);
                     tb::close(ui);
                 }
-                if ui.selectable_label(manual, "Manual commit").on_hover_text("Changes stay in an open transaction until you commit").clicked() {
+                let can_tx = cfg.as_ref().is_some_and(|c| c.kind.supports_transactions());
+                let tip = if can_tx { "Changes stay in an open transaction until you commit" } else { "This database has no transactions: each statement takes effect on its own" };
+                if ui.add_enabled(can_tx || manual, egui::SelectableLabel::new(manual, "Manual commit")).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                     actions.push(7);
                     tb::close(ui);
                 }
@@ -3522,6 +3638,9 @@ impl DataBugApp {
                     tb::close(ui);
                 }
             });
+            if cfg.is_some() && crate::ai::claude_path().is_some() && tb::button(ui, p, Kind::Ghost, None, "Ask Claude", false, true).on_hover_text("Describe a query and Claude writes it from this schema").clicked() {
+                actions.push(15);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // the console's database and schema
@@ -3655,6 +3774,13 @@ impl DataBugApp {
                 12 => self.open_sql_file(ctx),
                 13 => self.save_active_file(false),
                 14 => self.save_active_file(true),
+                15 => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        let (tab_id, conn_id) = (t.id, t.conn_id.clone());
+                        self.ensure_catalog(&conn_id, ctx);
+                        self.ask = Some(crate::ai::AskDialog::new(tab_id));
+                    }
+                }
                 _ => {}
             }
         }
@@ -3790,6 +3916,10 @@ impl DataBugApp {
                     ui.add_space(4.0);
                     changed |= crate::theme::checkbox(ui, p, &mut self.settings.auto_complete, "Show completion while typing").changed();
                     ui.add_space(4.0);
+                    if crate::ai::claude_path().is_some() {
+                        changed |= crate::theme::checkbox(ui, p, &mut self.settings.ai_auto_insert, "Put Claude's answers in the console").on_hover_text("Insert Claude's query (or replace the failed statement) as soon as it arrives, without clicking Insert.\nCtrl/⌘ + Z undoes it; it never runs on its own.").changed();
+                        changed |= crate::theme::checkbox(ui, p, &mut self.settings.ai_on_error, "Ask Claude when a statement fails").on_hover_text("Sends a failed statement, its error and the names and types of the tables it uses (no row data) to Claude, which suggests a fix in the Output tab.\nOff: a Fix with Claude button appears instead. Sign-in and connection errors are never sent.").changed();
+                    }
                     changed |= crate::theme::checkbox(ui, p, &mut self.settings.literal_quotes, "Type ' and \" directly").on_hover_text("For keyboards where those keys are dead keys, such as US-International.\nThe next key is typed plainly, so 'select' stays ASCII; use AltGr or another dead key for accents.\nIME composition is off in the editor while this is on.").changed();
                     ui.add_space(4.0);
                     ui.separator();
@@ -4014,6 +4144,7 @@ impl DataBugApp {
         let mut grid_action = GridAction::None;
         let mut insert: Option<String> = None;
         let mut toast: Option<String> = None;
+        let mut plan_ask: Option<crate::ai::AskDialog> = None;
         let mut fetches = Vec::new();
         let mut doc_runs: Vec<(u64, Vec<String>, String, Option<String>)> = Vec::new();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -4099,7 +4230,11 @@ impl DataBugApp {
                 }
             }
             BottomTab::Plan if tab.plan.is_some() => {
-                toast = tab.plan.as_mut().unwrap().show(ui, p);
+                let pv = tab.plan.as_mut().unwrap();
+                toast = pv.show(ui, p);
+                if std::mem::take(&mut pv.wants_claude) {
+                    plan_ask = Some(crate::ai::AskDialog::for_plan(tab.id, pv.sql.clone(), pv.plan.raw.clone()));
+                }
             }
             BottomTab::History => {
                 ui.horizontal(|ui| {
@@ -4127,6 +4262,24 @@ impl DataBugApp {
                 });
             }
             _ => {
+                if let Some(fix) = tab.fix.as_mut() {
+                    match fix_card(ui, p, fix) {
+                        FixAction::None => {}
+                        FixAction::Ask => fix.pending = true,
+                        FixAction::Dismiss => tab.fix = None,
+                        FixAction::Replace(code) => {
+                            if apply_fix(&mut tab.editor, fix, &code) {
+                                tab.fix = None;
+                            } else {
+                                toast = Some("The statement changed since it ran; copy the fix instead".into());
+                            }
+                        }
+                        FixAction::Copy(code) => {
+                            ui.ctx().copy_text(code);
+                            toast = Some("Fix copied".into());
+                        }
+                    }
+                }
                 egui::ScrollArea::vertical().drag_to_scroll(false).id_salt(("output", tab.id)).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     if tab.output.is_empty() {
                         ui.label(RichText::new("Run a statement with Ctrl/⌘ + Enter. Messages, timings and errors show up here.").color(p.faint));
@@ -4209,6 +4362,11 @@ impl DataBugApp {
                 t.editor.set_text(text);
                 t.editor.focus();
             }
+        }
+        if let Some(d) = plan_ask {
+            let conn = self.tabs[self.active].conn_id.clone();
+            self.ensure_catalog(&conn, ctx);
+            self.ask = Some(d);
         }
         if let Some(t) = toast {
             self.toast(t);
@@ -4322,6 +4480,8 @@ impl DataBugApp {
                         Dialect::Sqlite => "SQLite",
                         Dialect::Mongo => "Mongo shell",
                         Dialect::Redis => "Redis",
+                        Dialect::PartiQl => "PartiQL",
+                        Dialect::Athena => "Athena SQL",
                     }.into(), p.muted));
                 }
             });
@@ -4510,10 +4670,18 @@ impl DataBugApp {
         let lookup = |id: &str| catalogs.get(id).map(|e| e.catalog.clone());
         let mut er_action = ErAction::None;
         let mut cmp_action = CompareAction::None;
+        let mut roles_action = crate::roles_view::RolesAction::None;
         match self.tabs[ti].tool.as_mut() {
             Some(Tool::Er(v)) => er_action = v.show(ui, p),
             Some(Tool::Compare(v)) => cmp_action = v.show(ui, p, &conns, &lookup),
+            Some(Tool::Roles(v)) => roles_action = v.show(ui, p),
             None => {}
+        }
+        if let crate::roles_view::RolesAction::Script(title, script) = roles_action {
+            if let Some(Tool::Roles(v)) = &self.tabs[ti].tool {
+                let id = v.conn_id.clone();
+                self.open_script(&id, &title, script, ctx);
+            }
         }
         let tab_id = self.tabs[ti].id;
         match er_action {
@@ -4559,6 +4727,30 @@ impl DataBugApp {
     }
 
     fn modal_windows(&mut self, ctx: &egui::Context, p: &Palette) {
+        if let Some(d) = self.aws_add.as_mut() {
+            use crate::aws_discovery::DiscoveryOutcome;
+            match d.show(ctx, p, self.rt.handle(), &self.connections) {
+                DiscoveryOutcome::Open => {}
+                DiscoveryOutcome::Close => self.aws_add = None,
+                DiscoveryOutcome::Add(cfgs) => {
+                    self.aws_add = None;
+                    let n = cfgs.len();
+                    let project = self.settings.current_project.clone();
+                    for cfg in cfgs {
+                        if let Some(pr) = project.as_ref().and_then(|pid| self.projects.iter_mut().find(|p| &p.id == pid)) {
+                            pr.connections.push(cfg.id.clone());
+                        }
+                        self.connections.push(cfg);
+                    }
+                    if project.is_some() {
+                        self.store.save_projects(&self.projects);
+                    }
+                    self.store.save_connections(&self.connections);
+                    self.rebuild_virtuals();
+                    self.toast(format!("Added {n} connection{} from AWS", if n == 1 { "" } else { "s" }));
+                }
+            }
+        }
         if let Some(ed) = self.table_editor.as_mut() {
             match ed.show(ctx, p) {
                 EditorOutcome::Open => {}
@@ -4620,6 +4812,22 @@ impl DataBugApp {
                 }
             }
         }
+        let restore_out = self.restore.as_mut().map(|rd| (rd.show(ctx, p), rd.conn_id.clone()));
+        match restore_out {
+            Some((RestoreOutcome::Close, _)) => self.restore = None,
+            Some((RestoreOutcome::Restored, id)) => self.refresh_catalog(&id, ctx),
+            Some((RestoreOutcome::Start, id)) => {
+                if let (Some(cfg), Some(exe)) = (self.conn(&id).cloned(), crate::restore::pg_restore_path()) {
+                    let pw = self.store.password(ConnectionConfig::base_id(&cfg.id));
+                    let ssh = cfg.ssh.as_ref().and_then(|_| self.store.password(&databug_core::SshTunnel::secret_id(&cfg.id)));
+                    if let Some(rd) = self.restore.as_mut() {
+                        let (rx, child) = crate::restore::start(exe, cfg, pw, ssh, rd.options(), rd.path().to_path_buf(), self.rt.handle().clone(), ctx.clone());
+                        rd.phase = crate::restore::Phase::Running { rx, child };
+                    }
+                }
+            }
+            _ => {}
+        }
         if let Some(pd) = self.params.as_mut() {
             match pd.show(ctx, p) {
                 ParamsOutcome::Open => {}
@@ -4644,6 +4852,53 @@ impl DataBugApp {
                     let pd = self.params.take().unwrap();
                     self.check_and_dispatch(pd.tab_id, pd.stmts, pd.explain, pd.edit_refresh, ctx);
                 }
+            }
+        }
+        self.ask_window(ctx, p);
+    }
+
+    fn ask_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        use crate::ai::{self, AskOutcome};
+        let Some(tab_id) = self.ask.as_ref().map(|d| d.tab_id) else { return };
+        let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            self.ask = None;
+            return;
+        };
+        let conn_id = self.tabs[ti].conn_id.clone();
+        let loading = self.catalogs.get(&conn_id).is_none_or(|e| e.loading);
+        let auto = self.settings.ai_auto_insert;
+        match self.ask.as_mut().unwrap().show(ctx, p, loading, auto) {
+            AskOutcome::Open => {}
+            AskOutcome::Cancel => self.ask = None,
+            AskOutcome::Ask => {
+                let Some(kind) = self.conn(&conn_id).map(|c| c.kind) else { return };
+                let ed = &self.tabs[ti].editor;
+                let plan = self.ask.as_ref().and_then(|d| d.plan.clone());
+                let schema_ctx = self
+                    .catalog(&conn_id)
+                    .map(|c| match &plan {
+                        // only the tables the query and its plan touch
+                        Some((sql, raw)) => ai::schema_context(&ai::tables_in(c, &[sql, raw]), ed.schema().unwrap_or(&c.default_schema), kind),
+                        None => ai::schema_context(c, ed.schema().unwrap_or(&c.default_schema), kind),
+                    })
+                    .unwrap_or_default();
+                let dlg = self.ask.as_mut().unwrap();
+                let prompt = match &plan {
+                    Some((sql, raw)) => ai::build_plan_prompt(dlg.request(), kind, &schema_ctx, sql, raw),
+                    None => ai::build_prompt(dlg.request(), kind, &schema_ctx, ed.selected_text().unwrap_or(&ed.text)),
+                };
+                dlg.begin(ai::start(prompt, ctx.clone()));
+            }
+            AskOutcome::Insert(code) => {
+                self.tabs[ti].editor.insert(&code);
+                self.tabs[ti].editor.focus();
+                self.ask = None;
+            }
+            AskOutcome::AutoInsert(code, notes) => {
+                self.tabs[ti].editor.insert(&code);
+                self.tabs[ti].editor.focus();
+                self.ask = None;
+                self.toast(auto_insert_toast("Claude's query is in the console", &notes));
             }
         }
     }
@@ -5859,3 +6114,95 @@ fn write_file_atomic_preserves_symlink_and_permissions() {
     }
 
 
+
+enum FixAction {
+    None,
+    Ask,
+    Dismiss,
+    Replace(String),
+    Copy(String),
+}
+
+/// The card above the Output log for the last failed statement: a *Fix with
+/// Claude* button, Claude at work, or its corrected statement.
+fn fix_card(ui: &mut egui::Ui, p: &Palette, fix: &crate::ai::Fix) -> FixAction {
+    let mut act = FixAction::None;
+    egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Claude").strong());
+            if fix.rx.is_some() || fix.pending {
+                ui.spinner();
+                ui.label(RichText::new("Looking at the error…").color(p.muted));
+            } else if fix.result.is_none() {
+                ui.label(RichText::new("can suggest a fix for this error").color(p.muted));
+                if ui.button("Fix with Claude").on_hover_text("Sends the statement, the error and the names and types of the tables it uses (no row data)").clicked() {
+                    act = FixAction::Ask;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                    act = FixAction::Dismiss;
+                }
+            });
+        });
+        match &fix.result {
+            Some(Ok((code, notes))) => {
+                if !notes.is_empty() {
+                    ui.label(RichText::new(notes).size(12.0).color(p.muted));
+                }
+                ui.add(egui::TextEdit::multiline(&mut code.as_str()).font(FontId::monospace(12.5)).desired_rows(1).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    if ui.button("Replace statement").on_hover_text("Put the fix in place of the failed statement (Ctrl/⌘ + Z undoes it); it doesn't run").clicked() {
+                        act = FixAction::Replace(code.clone());
+                    }
+                    if ui.button("Copy").clicked() {
+                        act = FixAction::Copy(code.clone());
+                    }
+                    if ui.button("Ask again").clicked() {
+                        act = FixAction::Ask;
+                    }
+                });
+            }
+            Some(Err(e)) => {
+                crate::theme::error_text(ui, p, e, 12.0);
+                if ui.button("Try again").clicked() {
+                    act = FixAction::Ask;
+                }
+            }
+            None => {}
+        }
+    });
+    ui.add_space(6.0);
+    act
+}
+
+/// Put Claude's fix in place of the failed statement, found again if the
+/// text moved since it ran. False when the statement is no longer there.
+fn apply_fix(editor: &mut Editor, fix: &crate::ai::Fix, code: &str) -> bool {
+    let at = if editor.text.get(fix.range.clone()) == Some(fix.stmt.as_str()) { Some(fix.range.clone()) } else { editor.text.find(&fix.stmt).map(|i| i..i + fix.stmt.len()) };
+    let Some(r) = at else { return false };
+    editor.replace_range(r, code);
+    editor.focus();
+    true
+}
+
+fn auto_insert_toast(what: &str, notes: &str) -> String {
+    let first = notes.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    if first.is_empty() { format!("{what} (Ctrl/⌘ + Z undoes it)") } else { format!("{what} (Ctrl/⌘ + Z undoes it). {first}") }
+}
+
+#[test]
+fn claude_fix_replaces_the_failed_statement_even_after_it_moved() {
+    let fix = |stmt: &str, range: Range<usize>| crate::ai::Fix::new(stmt.into(), range, "err".into(), false);
+    let mut ed = Editor::new(egui::Id::new("t"), "SELECT 1;\nselect emial from c;\n".into(), Dialect::Postgres);
+    assert!(apply_fix(&mut ed, &fix("select emial from c", 10..29), "select email from c"));
+    assert_eq!(ed.text, "SELECT 1;\nselect email from c;\n");
+    // typed above it since it ran: found by its text
+    let mut ed = Editor::new(egui::Id::new("t"), "-- new\nSELECT 1;\nselect emial from c;\n".into(), Dialect::Postgres);
+    assert!(apply_fix(&mut ed, &fix("select emial from c", 10..29), "select email from c"));
+    assert!(ed.text.contains("select email from c;"));
+    // edited away: left alone
+    assert!(!apply_fix(&mut ed, &fix("select nope", 0..11), "x"));
+    assert_eq!(auto_insert_toast("Done", "\nTypo in email.\nMore"), "Done (Ctrl/⌘ + Z undoes it). Typo in email.");
+}

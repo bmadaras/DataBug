@@ -62,7 +62,7 @@ pub(crate) fn group_indexes(rows: Vec<Vec<Option<String>>>) -> Vec<(String, Stri
                     i.columns.push(col);
                 }
             }
-            _ => out.push((schema, table, IndexInfo { name, unique: truthy(r.get(3).and_then(|v| v.as_deref())), primary: truthy(r.get(4).and_then(|v| v.as_deref())), columns: if col.is_empty() { vec![] } else { vec![col] } })),
+            _ => out.push((schema, table, IndexInfo { detail: String::new(), name, unique: truthy(r.get(3).and_then(|v| v.as_deref())), primary: truthy(r.get(4).and_then(|v| v.as_deref())), columns: if col.is_empty() { vec![] } else { vec![col] } })),
         }
     }
     out
@@ -110,7 +110,7 @@ pub(crate) async fn introspect<C: DbConnection + ?Sized>(conn: &mut C, o: Opts<'
             if !t.indexes.iter().any(|i| i.primary) {
                 let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
                 if !pk.is_empty() {
-                    t.indexes.insert(0, IndexInfo { name: format!("{}_pkey", t.name), columns: pk, unique: true, primary: true });
+                    t.indexes.insert(0, IndexInfo { detail: String::new(), name: format!("{}_pkey", t.name), columns: pk, unique: true, primary: true });
                 }
             }
         }

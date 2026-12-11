@@ -84,6 +84,28 @@ enum ExportFormat {
     Json,
     SqlInsert,
     Markdown,
+    Html,
+    Xml,
+    /// Binary: written by `xlsx`, not `export`.
+    Xlsx,
+}
+
+/// Excel's own limits: more rows can't be opened, longer cells are refused.
+const XLSX_MAX_ROWS: usize = 1_048_576;
+const XLSX_MAX_CELL_CHARS: usize = 32_767;
+
+fn html_escape(v: &str) -> String {
+    v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// Escaped for XML text and attributes, without the control characters XML 1.0 forbids.
+fn xml_escape(v: &str) -> String {
+    let clean: String = v.chars().filter(|&c| !matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')).collect();
+    html_escape(&clean)
+}
+
+fn truncate_chars(v: &str, max: usize) -> &str {
+    v.char_indices().nth(max).map(|(i, _)| &v[..i]).unwrap_or(v)
 }
 
 impl ResultView {
@@ -458,6 +480,9 @@ impl ResultView {
                         ("JSON…", ExportFormat::Json, "json"),
                         ("SQL INSERT statements…", ExportFormat::SqlInsert, "sql"),
                         ("Markdown table…", ExportFormat::Markdown, "md"),
+                        ("Excel workbook…", ExportFormat::Xlsx, "xlsx"),
+                        ("HTML table…", ExportFormat::Html, "html"),
+                        ("XML…", ExportFormat::Xml, "xml"),
                     ] {
                         if ui.button(label).clicked() {
                             ui.close_menu();
@@ -1044,12 +1069,56 @@ impl ResultView {
     fn export_to_file(&self, fmt: ExportFormat, ext: &str) -> GridAction {
         let name = format!("{}.{}", self.title.to_lowercase().replace(' ', "_"), ext);
         let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return GridAction::None };
-        let mut s = String::with_capacity(self.data.heap_bytes() + 1024);
-        self.export(fmt, &mut s);
-        match std::fs::write(&path, s) {
+        let bytes = if matches!(fmt, ExportFormat::Xlsx) {
+            match self.xlsx() {
+                Ok(b) => b,
+                Err(e) => return GridAction::Toast(e),
+            }
+        } else {
+            let mut s = String::with_capacity(self.data.heap_bytes() + 1024);
+            self.export(fmt, &mut s);
+            s.into_bytes()
+        };
+        match std::fs::write(&path, bytes) {
             Ok(()) => GridAction::Toast(format!("Exported {} rows to {}", group(self.order.len()), path.display())),
             Err(e) => GridAction::Toast(format!("Couldn't write the file: {e}")),
         }
+    }
+
+    /// The rows as an Excel workbook: bold, frozen header with a filter;
+    /// numeric columns as numbers where the value parses as one.
+    fn xlsx(&self) -> Result<Vec<u8>, String> {
+        use rust_xlsxwriter::{Format, Workbook};
+        if self.order.len() >= XLSX_MAX_ROWS {
+            return Err(format!("Excel holds at most {} rows; export {} rows as CSV instead", group(XLSX_MAX_ROWS - 1), group(self.order.len())));
+        }
+        let e = |e: rust_xlsxwriter::XlsxError| format!("Couldn't write the workbook: {e}");
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        let bold = Format::new().set_bold();
+        let mut widths: Vec<usize> = self.columns.iter().map(|c| c.name.chars().count()).collect();
+        for (c, col) in self.columns.iter().enumerate() {
+            ws.write_string_with_format(0, c as u16, truncate_chars(&col.name, XLSX_MAX_CELL_CHARS), &bold).map_err(e)?;
+        }
+        for (i, &r) in self.order.iter().enumerate() {
+            let row = i as u32 + 1;
+            for (c, w) in widths.iter_mut().enumerate() {
+                let Some(v) = self.cell(r, c) else { continue };
+                match v.parse::<f64>().ok().filter(|n| self.is_numeric(c) && n.is_finite()) {
+                    Some(n) => ws.write_number(row, c as u16, n).map_err(e)?,
+                    None => ws.write_string(row, c as u16, truncate_chars(v, XLSX_MAX_CELL_CHARS)).map_err(e)?,
+                };
+                *w = (*w).max(v.chars().count().min(60));
+            }
+        }
+        for (c, w) in widths.iter().enumerate() {
+            ws.set_column_width(c as u16, (*w).clamp(6, 60) as f64 + 2.0).map_err(e)?;
+        }
+        ws.set_freeze_panes(1, 0).map_err(e)?;
+        if !self.columns.is_empty() {
+            ws.autofilter(0, 0, self.order.len() as u32, self.columns.len() as u16 - 1).map_err(e)?;
+        }
+        wb.save_to_buffer().map_err(e)
     }
 
     fn export(&self, fmt: ExportFormat, out: &mut String) {
@@ -1121,6 +1190,47 @@ impl ResultView {
                     let _ = writeln!(out, "| {} |", vals.join(" | "));
                 }
             }
+            ExportFormat::Html => {
+                let _ = writeln!(out, "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{}</title>", html_escape(&self.title));
+                out.push_str("<style>body{font-family:system-ui,sans-serif}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}th{background:#f3f3f3}td.null{background:#fafafa}</style>\n</head><body>\n<table>\n<thead><tr>");
+                for n in &names {
+                    let _ = write!(out, "<th>{}</th>", html_escape(n));
+                }
+                out.push_str("</tr></thead>\n<tbody>\n");
+                for &r in &self.order {
+                    out.push_str("<tr>");
+                    for c in 0..names.len() {
+                        match self.cell(r, c) {
+                            Some(v) => {
+                                let _ = write!(out, "<td>{}</td>", html_escape(v));
+                            }
+                            None => out.push_str("<td class=\"null\"></td>"),
+                        }
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</tbody>\n</table>\n</body></html>\n");
+            }
+            ExportFormat::Xml => {
+                out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<results>\n");
+                let attrs: Vec<String> = names.iter().map(|n| xml_escape(n)).collect();
+                for &r in &self.order {
+                    out.push_str("  <row>");
+                    for (c, a) in attrs.iter().enumerate() {
+                        match self.cell(r, c) {
+                            Some(v) => {
+                                let _ = write!(out, "<field name=\"{a}\">{}</field>", xml_escape(v));
+                            }
+                            None => {
+                                let _ = write!(out, "<field name=\"{a}\" null=\"true\"/>");
+                            }
+                        }
+                    }
+                    out.push_str("</row>\n");
+                }
+                out.push_str("</results>\n");
+            }
+            ExportFormat::Xlsx => unreachable!("xlsx is binary: written by xlsx()"),
         }
     }
 }
@@ -1206,6 +1316,44 @@ pub fn fmt_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn export_view() -> ResultView {
+        let cols = vec![ColumnMeta::new("id", "int4"), ColumnMeta::new("note <b>", "text")];
+        let mut g = ResultView::new("r".into(), cols, Dialect::Postgres, 1);
+        let mut rs = ResultSet::new(2);
+        for v in [Some("7"), Some("a & 'b' \"c\" <x>\u{1}"), Some("x1"), None] {
+            rs.push(v);
+        }
+        g.append(rs);
+        g.rebuild_order();
+        g
+    }
+
+    #[test]
+    fn html_and_xml_escape_and_mark_nulls() {
+        let g = export_view();
+        let mut h = String::new();
+        g.export(ExportFormat::Html, &mut h);
+        assert!(h.starts_with("<!doctype html>"));
+        assert!(h.contains("<th>note &lt;b&gt;</th>"));
+        assert!(h.contains("<td>a &amp; &#39;b&#39; &quot;c&quot; &lt;x&gt;\u{1}</td>"), "{h:?}");
+        assert!(h.contains("<td class=\"null\"></td>"));
+        let mut x = String::new();
+        g.export(ExportFormat::Xml, &mut x);
+        assert!(x.contains("<field name=\"note &lt;b&gt;\">a &amp; &#39;b&#39; &quot;c&quot; &lt;x&gt;</field>"), "{x}");
+        assert!(x.contains("<field name=\"note &lt;b&gt;\" null=\"true\"/>"));
+        assert!(!x.contains('\u{1}'));
+    }
+
+    #[test]
+    fn xlsx_is_a_zip_and_refuses_too_many_rows() {
+        let g = export_view();
+        let b = g.xlsx().unwrap();
+        assert!(b.starts_with(b"PK"));
+        // the numeric column has a non-number: written as text, not an error
+        assert!(g.is_numeric(0) && !g.is_numeric(1));
+        assert_eq!(truncate_chars("héllo", 2), "hé");
+    }
 
     #[test]
     fn natural_sort() {

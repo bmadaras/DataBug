@@ -160,7 +160,7 @@ impl PgConn {
         let schemas = collect(self, &format!("SELECT nspname FROM pg_namespace n WHERE {SYS} ORDER BY 1")).await?;
         let mut extras = Extras::default();
         for r in collect(self, INDEXES).await? {
-            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { name: cell(&r, 2), unique: truthy(r[3].as_deref()), primary: truthy(r[4].as_deref()), columns: split_list(r[5].as_ref()) }));
+            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { detail: String::new(), name: cell(&r, 2), unique: truthy(r[3].as_deref()), primary: truthy(r[4].as_deref()), columns: split_list(r[5].as_ref()) }));
         }
         for r in collect(self, FOREIGN_KEYS).await? {
             let on_delete = match cell(&r, 7).as_str() {

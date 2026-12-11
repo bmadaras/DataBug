@@ -364,6 +364,15 @@ pub fn statement_at(src: &str, cursor: usize, dialect: Dialect) -> Option<Range<
     if let Some(r) = stmts.iter().find(|r| r.start <= cursor && cursor <= r.end) {
         return Some(r.clone());
     }
+    // a statement on the cursor's line: the last one starting before the
+    // cursor (it was just typed), else the first after it (cursor in the indent)
+    let cursor = cursor.min(src.len());
+    let line_start = src[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = src[cursor..].find('\n').map_or(src.len(), |i| cursor + i);
+    let on_line: Vec<&Range<usize>> = stmts.iter().filter(|r| r.start < line_end && r.end > line_start).collect();
+    if let Some(r) = on_line.iter().rev().find(|r| r.start <= cursor).or(on_line.first()) {
+        return Some((*r).clone());
+    }
     // Nearest statement ending before the cursor on the same or previous lines,
     // unless a blank line separates them.
     let before = stmts.iter().rev().find(|r| r.end <= cursor)?;
@@ -382,6 +391,30 @@ mod tests {
 
     fn parts(src: &str, d: Dialect) -> Vec<&str> {
         split_statements(src, d).into_iter().map(|r| &src[r]).collect()
+    }
+
+    /// Ctrl/⌘ + Enter runs the statement on the cursor's line.
+    #[test]
+    fn statement_on_the_cursors_line() {
+        let d = Dialect::Postgres;
+        let at = |src: &str| {
+            let c = src.find('|').unwrap();
+            let s = src.replacen('|', "", 1);
+            statement_at(&s, c, d).map(|r| s[r].to_string())
+        };
+        // the indent of a statement's line, not the line above
+        assert_eq!(at("select 1;\n|    select 2;"), Some("select 2".into()));
+        // end of the line, after the semicolon
+        assert_eq!(at("select 1;\nselect 2;|\nselect 3;"), Some("select 2".into()));
+        // two on one line: the one just finished, or the next when before both
+        assert_eq!(at("select 1; |select 2;"), Some("select 2".into()));
+        assert_eq!(at("select 1;| select 2;"), Some("select 1".into()));
+        assert_eq!(at("|  select 1; select 2;"), Some("select 1".into()));
+        // any line of a multi-line statement
+        assert_eq!(at("select a,\n|  b\nfrom t;\nselect 2;"), Some("select a,\n  b\nfrom t".into()));
+        // a blank line right after a statement still runs it; two blank lines don't
+        assert_eq!(at("select 1;\n|\nselect 2;"), Some("select 1".into()));
+        assert_eq!(at("select 1;\n\n|\n\nselect 2;"), None);
     }
 
     #[test]

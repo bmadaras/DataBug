@@ -28,6 +28,8 @@ pub enum Action {
     Copy(String),
     Insert(String),
     NewConnection,
+    /// Scan AWS for RDS/Aurora, DynamoDB and Athena to add as connections.
+    AddFromAws,
     EditTable(String, String, String),
     NewTable(String, String),
     EditObject(String, String, SourceRef),
@@ -41,7 +43,11 @@ pub enum Action {
     AssemblyProperties(String, DbObject),
     ErDiagram(String, String),
     Compare(String, String),
+    /// PostgreSQL: the users, roles and privileges tool.
+    UsersAndRoles(String),
     ImportCsv(String, String, Option<String>),
+    /// Restore a binary pg_dump file into this connection's database.
+    RestoreDump(String),
     Rename(String, String, RenameTarget),
     /// Change which schemas the explorer shows (`None` = all).
     SetSchemas(String, Option<Vec<String>>),
@@ -482,9 +488,17 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Logo
         ui.label(RichText::new("Database explorer").font(bold(13.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if icon_button(ui, p, HeaderIcon::Plus, true).on_hover_text("New connection").clicked() {
-                actions.push(Action::NewConnection);
-            }
+            let plus = icon_button(ui, p, HeaderIcon::Plus, true).on_hover_text("New connection, or add databases from AWS");
+            crate::toolbar::dropdown(ui, &plus, 200.0, |ui| {
+                if ui.button("New connection…").clicked() {
+                    actions.push(Action::NewConnection);
+                    crate::toolbar::close(ui);
+                }
+                if ui.button("Add from AWS…").on_hover_text("Find RDS/Aurora databases, DynamoDB and Athena with your AWS credentials").clicked() {
+                    actions.push(Action::AddFromAws);
+                    crate::toolbar::close(ui);
+                }
+            });
             if icon_button(ui, p, HeaderIcon::Search, false).on_hover_text("Find in database: tables, columns, routines, definitions and data  (Ctrl/⌘ + F outside the editor)").clicked() {
                 actions.push(Action::SearchDatabase);
             }
@@ -609,7 +623,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Logo
                         ui.close_menu();
                     }
                 }
-                if cfg.kind != DbKind::MongoDb {
+                if !matches!(cfg.kind, DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena) {
                     ui.separator();
                     if ui.button("ER diagram").clicked() {
                         actions.push(Action::ErDiagram(cfg.id.clone(), default_schema.clone()));
@@ -626,6 +640,14 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Logo
                 }
                 if ui.button("Import CSV…").clicked() {
                     actions.push(Action::ImportCsv(cfg.id.clone(), default_schema.clone(), None));
+                    ui.close_menu();
+                }
+                if restorable(cfg) && ui.button("Restore pg_dump file…").on_hover_text("Restore a custom-format dump (pg_dump -Fc) with pg_restore").clicked() {
+                    actions.push(Action::RestoreDump(cfg.id.clone()));
+                    ui.close_menu();
+                }
+                if matches!(cfg.kind, DbKind::Postgres | DbKind::TimescaleDb) && ui.button("Users and roles…").clicked() {
+                    actions.push(Action::UsersAndRoles(cfg.id.clone()));
                     ui.close_menu();
                 }
                 if cfg.supports_databases() && ui.button("Choose databases…").clicked() {
@@ -757,6 +779,14 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Logo
                     }
                     if ui.button("Refresh schema").clicked() {
                         actions.push(Action::Retry(vid.clone()));
+                        ui.close_menu();
+                    }
+                    if restorable(cfg) && ui.button("Restore pg_dump file…").clicked() {
+                        actions.push(Action::RestoreDump(vid.clone()));
+                        ui.close_menu();
+                    }
+                    if matches!(vcfg.kind, DbKind::Postgres | DbKind::TimescaleDb) && ui.button("Users and roles…").clicked() {
+                        actions.push(Action::UsersAndRoles(vid.clone()));
                         ui.close_menu();
                     }
                     if !is_primary && ui.button("Hide database").clicked() {
@@ -1306,6 +1336,11 @@ fn schema_picker(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, cfg: &C
 
 /// "New query console" at the top of a schema's (or its objects') right-click
 /// menu: a console on the connection with that schema current.
+/// PostgreSQL databases that pg_restore can write to.
+fn restorable(cfg: &ConnectionConfig) -> bool {
+    matches!(cfg.kind, DbKind::Postgres | DbKind::TimescaleDb) && !cfg.read_only
+}
+
 fn new_console_item(ui: &mut egui::Ui, cfg: &ConnectionConfig, schema: &str, actions: &mut Vec<Action>) {
     if ui.button("New query console").on_hover_text(format!("Open a query console on {} in {schema}", cfg.name)).clicked() {
         actions.push(Action::NewConsoleIn(cfg.id.clone(), schema.to_string()));
@@ -1348,7 +1383,7 @@ fn remove_word(kind: ObjectKind) -> &'static str {
 fn schema_menu(resp: egui::Response, p: &Palette, cfg: &ConnectionConfig, schema: &str, actions: &mut Vec<Action>) {
     resp.context_menu(|ui| {
         new_console_item(ui, cfg, schema, actions);
-        if cfg.kind != DbKind::MongoDb {
+        if !matches!(cfg.kind, DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena) {
             if ui.button("New table…").clicked() {
                 actions.push(Action::NewTable(cfg.id.clone(), schema.to_string()));
                 ui.close_menu();
@@ -1398,7 +1433,7 @@ fn schema_body(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &L
         let r = row(ui, p, st, logos, &gk, depth, true, Glyph::Group(kind), kind.group_label(), &n.to_string(), false, false);
         r.resp.context_menu(|ui| {
             new_console_item(ui, cfg, &s.name, actions);
-            if kind == ObjectKind::Table && cfg.kind != DbKind::MongoDb && ui.button("New table…").clicked() {
+            if kind == ObjectKind::Table && !matches!(cfg.kind, DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena) && ui.button("New table…").clicked() {
                 actions.push(Action::NewTable(cfg.id.clone(), s.name.clone()));
                 ui.close_menu();
             }
@@ -1512,7 +1547,7 @@ fn table_rows(open: &HashSet<String>, s: &SchemaInfo, t: &TableInfo) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn table_node(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Logos, cfg: &ConnectionConfig, schema: &str, s: &SchemaInfo, t: &TableInfo, depth: usize, actions: &mut Vec<Action>) {
     let key = format!("t:{}:{}:{}", cfg.id, schema, t.name);
-    let editable = cfg.kind != DbKind::MongoDb || t.kind == ObjectKind::View;
+    let editable = !matches!(cfg.kind, DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena) || t.kind == ObjectKind::View;
     let r = row(ui, p, st, logos, &key, depth, true, Glyph::Kind(t.kind), &t.name, "", editable, false);
     let edit_action = || match t.kind {
         ObjectKind::Table => Action::EditTable(cfg.id.clone(), schema.to_string(), t.name.clone()),
@@ -1531,7 +1566,7 @@ fn table_node(ui: &mut egui::Ui, p: &Palette, st: &mut ExplorerState, logos: &Lo
         }
         actions.push(Action::SelectTop(cfg.id.clone(), schema.to_string(), t.name.clone()));
     }
-    let sql = cfg.kind != DbKind::MongoDb;
+    let sql = !matches!(cfg.kind, DbKind::MongoDb | DbKind::DynamoDb | DbKind::Athena);
     tip(st, r.resp, format!("{} {}.{} · {} columns\nDouble-click to open the first 100 rows", t.kind.label(), schema, t.name, t.columns.len()))
         .context_menu(|ui| {
             new_console_item(ui, cfg, schema, actions);
@@ -1657,7 +1692,7 @@ mod tests {
             for c in 0..8 {
                 t.columns.push(ColumnInfo { name: format!("col_{c}"), data_type: "integer".into(), nullable: true, primary_key: c == 0, default: None });
             }
-            t.indexes.push(IndexInfo { name: format!("ix_{i}"), columns: vec!["col_1".into()], unique: false, primary: false });
+            t.indexes.push(IndexInfo { detail: String::new(), name: format!("ix_{i}"), columns: vec!["col_1".into()], unique: false, primary: false });
             t.foreign_keys.push(ForeignKey { name: format!("fk_{i}"), columns: vec!["col_2".into()], ref_schema: "public".into(), ref_table: "table_00000".into(), ref_columns: vec!["col_0".into()], on_delete: String::new() });
             s.tables.push(t);
         }

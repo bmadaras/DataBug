@@ -162,7 +162,7 @@ impl DbConnection for MyConn {
         let mut extras = Extras::default();
         for r in collect(self, &format!("SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA NOT IN {SYS} GROUP BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE")).await.unwrap_or_default() {
             let name = cell(&r, 2);
-            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { primary: name == "PRIMARY", unique: cell(&r, 3) == "0", columns: split_list(r[4].as_ref()), name }));
+            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { detail: String::new(), primary: name == "PRIMARY", unique: cell(&r, 3) == "0", columns: split_list(r[4].as_ref()), name }));
         }
         for r in collect(
             self,

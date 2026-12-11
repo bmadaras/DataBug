@@ -75,10 +75,10 @@ Or grab the `.dmg`, setup `.exe` or `.tar.gz` from the [latest release](https://
 |---|---|
 | Relational | PostgreSQL · MySQL / MariaDB · SQL Server · SQLite · Oracle · IBM Db2 · H2 |
 | Document | MongoDB · CouchDB |
-| Key-value | Redis |
+| Key-value | Redis / Valkey · DynamoDB |
 | Wide-column | Cassandra |
 | Time series | TimescaleDB · QuestDB · InfluxDB |
-| Analytical | DuckDB · ClickHouse |
+| Analytical | DuckDB · ClickHouse · Amazon Athena |
 | Distributed | CockroachDB · Spark SQL |
 
 Drivers, what's tested against live servers, and each query console's language are in [docs/databases.md](docs/databases.md).

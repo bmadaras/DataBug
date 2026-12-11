@@ -20,6 +20,8 @@ pub enum DbKind {
     H2,
     Redis,
     ClickHouse,
+    DynamoDb,
+    Athena,
 }
 
 /// What kind of database an engine is, for grouping engines in the UI.
@@ -56,7 +58,7 @@ impl DbCategory {
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 18] = [
+    pub const ALL: [DbKind; 20] = [
         DbKind::Postgres,
         DbKind::MySql,
         DbKind::MsSql,
@@ -67,9 +69,11 @@ impl DbKind {
         DbKind::H2,
         DbKind::DuckDb,
         DbKind::ClickHouse,
+        DbKind::Athena,
         DbKind::CouchDb,
         DbKind::Cassandra,
         DbKind::Redis,
+        DbKind::DynamoDb,
         DbKind::TimescaleDb,
         DbKind::QuestDb,
         DbKind::InfluxDb,
@@ -95,8 +99,11 @@ impl DbKind {
             DbKind::InfluxDb => "InfluxDB",
             DbKind::Spark => "Spark SQL",
             DbKind::H2 => "H2",
-            DbKind::Redis => "Redis",
+            // Valkey speaks the same protocol and commands
+            DbKind::Redis => "Redis / Valkey",
             DbKind::ClickHouse => "ClickHouse",
+            DbKind::DynamoDb => "DynamoDB",
+            DbKind::Athena => "Amazon Athena",
         }
     }
 
@@ -120,6 +127,8 @@ impl DbKind {
             DbKind::H2 => "H2",
             DbKind::Redis => "RD",
             DbKind::ClickHouse => "CH",
+            DbKind::DynamoDb => "DY",
+            DbKind::Athena => "AT",
         }
     }
 
@@ -147,6 +156,8 @@ impl DbKind {
             DbKind::Redis => 6379,
             // the HTTP interface (8443 with TLS, as on ClickHouse Cloud)
             DbKind::ClickHouse => 8123,
+            // reached through the AWS SDK; a port only matters for DynamoDB Local
+            DbKind::DynamoDb | DbKind::Athena => 0,
         }
     }
 
@@ -169,16 +180,18 @@ impl DbKind {
             DbKind::ClickHouse => Dialect::ClickHouse,
             DbKind::CouchDb => Dialect::Mongo,
             DbKind::Redis => Dialect::Redis,
+            DbKind::DynamoDb => Dialect::PartiQl,
+            DbKind::Athena => Dialect::Athena,
         }
     }
 
     pub fn category(self) -> DbCategory {
         match self {
             DbKind::Postgres | DbKind::MySql | DbKind::MsSql | DbKind::Sqlite | DbKind::Oracle | DbKind::Db2 | DbKind::H2 => DbCategory::Relational,
-            DbKind::DuckDb | DbKind::ClickHouse => DbCategory::Analytical,
+            DbKind::DuckDb | DbKind::ClickHouse | DbKind::Athena => DbCategory::Analytical,
             DbKind::MongoDb | DbKind::CouchDb => DbCategory::Document,
             DbKind::Cassandra => DbCategory::WideColumn,
-            DbKind::Redis => DbCategory::KeyValue,
+            DbKind::Redis | DbKind::DynamoDb => DbCategory::KeyValue,
             DbKind::TimescaleDb | DbKind::QuestDb | DbKind::InfluxDb => DbCategory::TimeSeries,
             DbKind::CockroachDb | DbKind::Spark => DbCategory::Distributed,
         }
@@ -193,11 +206,11 @@ impl DbKind {
             DbKind::Postgres | DbKind::TimescaleDb | DbKind::CockroachDb => {
                 Some(if schema == "public" { "SET search_path TO public".to_string() } else { format!("SET search_path TO {q}, public") })
             }
-            DbKind::MySql | DbKind::Spark | DbKind::Cassandra | DbKind::ClickHouse => Some(format!("USE {q}")),
+            DbKind::MySql | DbKind::Spark | DbKind::Cassandra | DbKind::ClickHouse | DbKind::Athena => Some(format!("USE {q}")),
             DbKind::Oracle => Some(format!("ALTER SESSION SET CURRENT_SCHEMA = {q}")),
             DbKind::Db2 | DbKind::H2 => Some(format!("SET SCHEMA {q}")),
             DbKind::DuckDb => Some(format!("SET schema = {}", Dialect::Postgres.quote_literal(schema))),
-            DbKind::MsSql | DbKind::Sqlite | DbKind::MongoDb | DbKind::CouchDb | DbKind::QuestDb | DbKind::InfluxDb | DbKind::Redis => None,
+            DbKind::MsSql | DbKind::Sqlite | DbKind::MongoDb | DbKind::CouchDb | DbKind::QuestDb | DbKind::InfluxDb | DbKind::Redis | DbKind::DynamoDb => None,
         }
     }
 
@@ -208,9 +221,15 @@ impl DbKind {
             DbKind::MongoDb => "test",
             DbKind::CockroachDb => "defaultdb",
             DbKind::QuestDb => "qdb",
-            DbKind::Spark | DbKind::ClickHouse => "default",
+            DbKind::Spark | DbKind::ClickHouse | DbKind::Athena => "default",
             _ => "",
         }
+    }
+
+    /// Whether the engine has transactions DataBug can open and commit (what
+    /// each driver reports once connected, known before connecting).
+    pub fn supports_transactions(self) -> bool {
+        matches!(self, DbKind::Postgres | DbKind::CockroachDb | DbKind::TimescaleDb | DbKind::H2 | DbKind::MySql | DbKind::MsSql | DbKind::Sqlite | DbKind::Oracle | DbKind::Db2 | DbKind::DuckDb)
     }
 
     pub fn is_file_based(self) -> bool {
@@ -237,18 +256,25 @@ pub enum Dialect {
     /// ClickHouse SQL: backtick or double-quoted identifiers, single-quoted
     /// strings with backslash escapes, case-sensitive function names.
     ClickHouse,
+    /// DynamoDB's PartiQL: `"table"."index"`, single-quoted strings,
+    /// `{'k': v}` items and `?` parameters.
+    PartiQl,
+    /// Amazon Athena's SQL (Trino): double-quoted identifiers, lowercase names.
+    Athena,
 }
 
 impl Dialect {
     pub fn quote_ident(self, name: &str) -> String {
-        let plain = !name.is_empty()
+        // DynamoDB reserves hundreds of words (name, status, date…): always quote
+        let plain = self != Dialect::PartiQl
+            && !name.is_empty()
             && name
                 .chars()
                 .next()
                 .map(|c| c.is_ascii_alphabetic() || c == '_')
                 .unwrap_or(false)
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && (self != Dialect::Postgres || name.chars().all(|c| !c.is_ascii_uppercase()));
+            && (!matches!(self, Dialect::Postgres | Dialect::Athena) || name.chars().all(|c| !c.is_ascii_uppercase()));
         if plain {
             return name.to_string();
         }
@@ -414,6 +440,24 @@ pub struct ConnectionConfig {
     /// InfluxDB 2.x organization (for Flux queries and the bucket list).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub org: String,
+    /// AWS region (Athena), e.g. `us-east-1`; empty uses the profile's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// AWS profile for reading `password_secret` (DynamoDB and Athena use
+    /// `user` as their profile); empty is the default credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_profile: String,
+    /// AWS Secrets Manager secret (name or ARN) holding the sign-in details,
+    /// read at each connect instead of the keychain password.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_secret: String,
+    /// Where each field is in that secret: `user`, `password`, `host`,
+    /// `port`, `database` → a dotted path. Unmapped fields are found by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secret_map: std::collections::BTreeMap<String, String>,
+    /// Athena workgroup; empty is `primary`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workgroup: String,
     /// Db2 / Spark: the ODBC driver name as registered with the driver
     /// manager, e.g. `IBM DB2 ODBC DRIVER` or `Simba Spark ODBC Driver`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -468,6 +512,11 @@ impl ConnectionConfig {
             ms_auth: MsAuth::SqlServer,
             oracle_sid: false,
             org: String::new(),
+            region: String::new(),
+            workgroup: String::new(),
+            aws_profile: String::new(),
+            password_secret: String::new(),
+            secret_map: Default::default(),
             odbc_driver: String::new(),
             odbc_options: String::new(),
             visible_schemas: None,
@@ -554,6 +603,14 @@ pub struct Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transactional_engines() {
+        assert!(DbKind::Postgres.supports_transactions() && DbKind::DuckDb.supports_transactions() && DbKind::Db2.supports_transactions());
+        for k in [DbKind::Athena, DbKind::Cassandra, DbKind::InfluxDb, DbKind::QuestDb, DbKind::Spark, DbKind::ClickHouse, DbKind::MongoDb, DbKind::Redis, DbKind::DynamoDb, DbKind::CouchDb] {
+            assert!(!k.supports_transactions(), "{k:?}");
+        }
+    }
 
     #[test]
     fn every_engine_has_one_category() {

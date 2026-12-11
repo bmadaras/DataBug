@@ -410,10 +410,10 @@ impl DbConnection for ClickHouseConn {
         // the sorting key is the primary index (the primary key is a prefix of it)
         for r in collect(self, &format!("SELECT database, name, primary_key, sorting_key FROM system.tables WHERE database NOT IN {SYSTEM_DBS} AND (primary_key != '' OR sorting_key != '')")).await.unwrap_or_default() {
             let key = if cell(&r, 3).is_empty() { r[2].as_ref() } else { r[3].as_ref() };
-            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { name: "PRIMARY".into(), columns: split_list(key), unique: false, primary: true }));
+            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { detail: String::new(), name: "PRIMARY".into(), columns: split_list(key), unique: false, primary: true }));
         }
         for r in collect(self, &format!("SELECT database, table, name, type, expr FROM system.data_skipping_indices WHERE database NOT IN {SYSTEM_DBS}")).await.unwrap_or_default() {
-            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { name: format!("{} ({})", cell(&r, 2), cell(&r, 3)), columns: split_list(r[4].as_ref()), unique: false, primary: false }));
+            extras.indexes.push((cell(&r, 0), cell(&r, 1), IndexInfo { detail: String::new(), name: format!("{} ({})", cell(&r, 2), cell(&r, 3)), columns: split_list(r[4].as_ref()), unique: false, primary: false }));
         }
         let default = if self.database.is_empty() { "default".to_string() } else { self.database.clone() };
         let mut cat = build_catalog(rows, default, schemas.iter().map(|r| cell(r, 0)).collect(), extras);

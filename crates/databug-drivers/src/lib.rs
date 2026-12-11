@@ -38,6 +38,14 @@ mod influx;
 mod clickhouse;
 #[cfg(feature = "redis")]
 mod redis_conn;
+#[cfg(feature = "dynamodb")]
+mod dynamo;
+#[cfg(feature = "athena")]
+mod athena;
+#[cfg(any(feature = "dynamodb", feature = "athena"))]
+mod aws;
+#[cfg(feature = "aws")]
+pub use aws::{arn_region, discover, list_secrets, Found, SecretEntry, REGIONS};
 #[cfg(feature = "ssh")]
 mod ssh;
 #[cfg(feature = "ssh")]
@@ -250,6 +258,8 @@ pub fn available() -> Vec<DbKind> {
         (cfg!(feature = "spark"), DbKind::Spark),
         (cfg!(feature = "h2"), DbKind::H2),
         (cfg!(feature = "redis"), DbKind::Redis),
+        (cfg!(feature = "dynamodb"), DbKind::DynamoDb),
+        (cfg!(feature = "athena"), DbKind::Athena),
     ]
     .into_iter()
     .filter_map(|(compiled, kind)| compiled.then_some(kind))
@@ -260,6 +270,11 @@ pub fn available() -> Vec<DbKind> {
 /// is the SSH password or key passphrase. Must be called inside a Tokio
 /// runtime.
 pub async fn connect_with(cfg: &ConnectionConfig, password: Option<&str>, ssh_secret: Option<&str>) -> anyhow::Result<Box<dyn DbConnection>> {
+    let (resolved, secret_pw) = resolve_login(cfg).await?;
+    let (cfg, password) = match &resolved {
+        Some(c) => (c, secret_pw.as_deref()),
+        None => (cfg, password),
+    };
     #[cfg(feature = "ssh")]
     if cfg.ssh.is_some() && !cfg.kind.is_file_based() {
         if cfg.kind == DbKind::MongoDb && !cfg.uri.trim().is_empty() {
@@ -278,6 +293,107 @@ pub async fn connect_with(cfg: &ConnectionConfig, password: Option<&str>, ssh_se
         anyhow::bail!("SSH tunnel support isn't included in this build");
     }
     connect(cfg, password).await
+}
+
+/// Open the connection's SSH tunnel for an external tool such as
+/// `pg_restore`: it forwards to the database while the guard lives. `None`
+/// when the connection has no tunnel.
+pub async fn open_tunnel(cfg: &ConnectionConfig, ssh_secret: Option<&str>) -> anyhow::Result<Option<(Arc<dyn std::any::Any + Send + Sync>, u16)>> {
+    if cfg.ssh.is_none() || cfg.kind.is_file_based() {
+        return Ok(None);
+    }
+    #[cfg(feature = "ssh")]
+    {
+        init_crypto();
+        let t = ssh::open(cfg, ssh_secret).await?;
+        let port = t.port;
+        Ok(Some((t, port)))
+    }
+    #[cfg(not(feature = "ssh"))]
+    {
+        let _ = ssh_secret;
+        anyhow::bail!("SSH tunnel support isn't included in this build")
+    }
+}
+
+/// Engines whose sign-in can come from an AWS Secrets Manager secret
+/// (DynamoDB and Athena sign in with AWS credentials themselves).
+pub fn uses_secret(cfg: &ConnectionConfig) -> bool {
+    !cfg.password_secret.trim().is_empty() && !matches!(cfg.kind, DbKind::DynamoDb | DbKind::Athena | DbKind::Sqlite | DbKind::DuckDb)
+}
+
+/// For a connection whose sign-in is in a secret: the config with the
+/// secret's user (and its host, port and database where the connection
+/// leaves them empty or maps them), and the password. `None` when the
+/// connection doesn't use a secret. The password is never stored.
+pub async fn resolve_login(cfg: &ConnectionConfig) -> anyhow::Result<(Option<ConnectionConfig>, Option<String>)> {
+    if !uses_secret(cfg) {
+        return Ok((None, None));
+    }
+    #[cfg(feature = "aws")]
+    {
+        let id = cfg.password_secret.trim();
+        let text = aws::read_secret(&cfg.aws_profile, &cfg.region, id).await?;
+        let l = databug_core::secret::interpret(&text, &cfg.secret_map);
+        let pw = l.password.ok_or_else(|| anyhow::anyhow!("Couldn't find a password in secret {id}: edit the connection and use Check secret to choose its field"))?;
+        let mut c = cfg.clone();
+        let mapped = |f: &str| cfg.secret_map.get(f).is_some_and(|p| !p.is_empty());
+        if let Some(u) = l.user {
+            c.user = u;
+        }
+        if let Some(h) = l.host.filter(|_| mapped("host") || cfg.host.trim().is_empty()) {
+            c.host = h;
+        }
+        if let Some(port) = l.port.filter(|_| mapped("port") || cfg.port == 0) {
+            c.port = port;
+        }
+        if let Some(d) = l.database.filter(|_| mapped("database") || cfg.database.trim().is_empty()) {
+            c.database = d;
+        }
+        Ok((Some(c), Some(pw)))
+    }
+    #[cfg(not(feature = "aws"))]
+    anyhow::bail!("AWS Secrets Manager support isn't included in this build")
+}
+
+/// The region an AWS profile is set to (empty profile: the default one).
+pub async fn profile_region(profile: &str) -> Option<String> {
+    #[cfg(any(feature = "dynamodb", feature = "athena"))]
+    {
+        aws::load(profile, "", "").await.ok().map(|a| a.region)
+    }
+    #[cfg(not(any(feature = "dynamodb", feature = "athena")))]
+    {
+        let _ = profile;
+        None
+    }
+}
+
+/// What a secret holds, for the connection dialog: its key paths and where
+/// each field was found, with the password reduced to its length.
+#[derive(Debug, Clone, Default)]
+pub struct SecretCheck {
+    pub paths: Vec<String>,
+    pub found_at: std::collections::BTreeMap<String, String>,
+    pub user: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub password_len: Option<usize>,
+}
+
+pub async fn check_secret(cfg: &ConnectionConfig) -> anyhow::Result<SecretCheck> {
+    #[cfg(feature = "aws")]
+    {
+        let text = aws::read_secret(&cfg.aws_profile, &cfg.region, cfg.password_secret.trim()).await?;
+        let l = databug_core::secret::interpret(&text, &cfg.secret_map);
+        Ok(SecretCheck { paths: databug_core::secret::paths(&text), found_at: l.found_at, user: l.user, host: l.host, port: l.port, database: l.database, password_len: l.password.map(|p| p.chars().count()) })
+    }
+    #[cfg(not(feature = "aws"))]
+    {
+        let _ = cfg;
+        anyhow::bail!("AWS Secrets Manager support isn't included in this build")
+    }
 }
 
 /// Open a connection directly (ignoring any SSH tunnel). Must be called
@@ -317,6 +433,10 @@ pub async fn connect(cfg: &ConnectionConfig, password: Option<&str>) -> anyhow::
             DbKind::ClickHouse => Ok(Box::new(clickhouse::ClickHouseConn::connect(cfg, pw).await?) as Box<dyn DbConnection>),
             #[cfg(feature = "redis")]
             DbKind::Redis => Ok(Box::new(redis_conn::RedisConn::connect(cfg, pw).await?) as Box<dyn DbConnection>),
+            #[cfg(feature = "dynamodb")]
+            DbKind::DynamoDb => Ok(Box::new(dynamo::DynConn::connect(cfg).await?) as Box<dyn DbConnection>),
+            #[cfg(feature = "athena")]
+            DbKind::Athena => Ok(Box::new(athena::AthenaConn::connect(cfg).await?) as Box<dyn DbConnection>),
             #[cfg(feature = "oracle")]
             DbKind::Oracle => Ok(Box::new(oracle::OraConn::connect(cfg, pw).await?) as Box<dyn DbConnection>),
             #[cfg(feature = "db2")]
@@ -403,7 +523,7 @@ impl Drop for Batcher<'_> {
 }
 
 /// Run a query and collect every row (used for introspection).
-pub(crate) async fn collect<C: DbConnection + ?Sized>(conn: &mut C, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+pub async fn collect<C: DbConnection + ?Sized>(conn: &mut C, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
     let rows: Arc<Mutex<Vec<Vec<Option<String>>>>> = Arc::default();
     let r2 = rows.clone();
     let sink: Sink = Arc::new(move |ev| {

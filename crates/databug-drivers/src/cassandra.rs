@@ -217,7 +217,7 @@ impl DbConnection for CassConn {
             for t in &mut s.tables {
                 let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
                 if !pk.is_empty() && t.kind == ObjectKind::Table {
-                    t.indexes.push(IndexInfo { name: format!("{}_pkey", t.name), columns: pk, unique: true, primary: true });
+                    t.indexes.push(IndexInfo { detail: String::new(), name: format!("{}_pkey", t.name), columns: pk, unique: true, primary: true });
                 }
             }
         }
@@ -226,7 +226,7 @@ impl DbConnection for CassConn {
             for r in ix {
                 if let Some(t) = schemas.iter_mut().find(|s| s.name == r[0]).and_then(|s| s.tables.iter_mut().find(|t| t.name == r[1])) {
                     let target = cql_map_get(&r[3], "target").unwrap_or_default();
-                    t.indexes.push(IndexInfo { name: r[2].clone(), columns: if target.is_empty() { vec![] } else { vec![target] }, unique: false, primary: false });
+                    t.indexes.push(IndexInfo { detail: String::new(), name: r[2].clone(), columns: if target.is_empty() { vec![] } else { vec![target] }, unique: false, primary: false });
                 }
             }
         }

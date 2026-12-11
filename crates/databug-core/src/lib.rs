@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod config;
 pub mod plan;
 pub mod result;
+pub mod secret;
 
 pub use catalog::{Catalog, ColumnInfo, DbObject, ForeignKey, IndexInfo, ObjectKind, SchemaInfo, TableInfo, Vocabulary, Word};
 pub use config::{Capabilities, ConnectionConfig, DbCategory, DbKind, Dialect, MsAuth, SshAuth, SshTunnel, SslMode};

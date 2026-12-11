@@ -6,6 +6,29 @@ Add a line under **Unreleased** in the same pull request as the change, in the s
 
 ## [Unreleased]
 
+### Added
+
+- Ask Claude: describe a query in the query console's toolbar and Claude (your installed Claude Code) writes it from the connection's schema, for you to insert and run; tailored for PostgreSQL, Redis/Valkey and DynamoDB (it picks a table or index key so queries don't scan)
+- DynamoDB connections through your AWS credentials (profile, SSO, environment or IAM role; region; optional endpoint for DynamoDB Local), with PartiQL query consoles. The explorer shows each table's key, its global and local secondary indexes (keys and projection) and the attributes seen in a sample of 10 items
+- DynamoDB completion offers a table's indexes after `"Table".` and lists the partition and sort key of the table or index first; an inspection warns when a SELECT has no `=` or `IN` on the partition key (a full scan, billed per item read) and names the index that would serve the WHERE, and when an UPDATE or DELETE lacks the full key
+- DynamoDB reads stop at the row limit and at a trailing `LIMIT n` (DataBug applies it, since PartiQL has none), asking DynamoDB to read no more items per page than are still needed; the Output tab shows the capacity units each statement consumed
+- Redis connections are labelled Redis / Valkey: Valkey works through the same driver
+- Amazon Athena connections through your AWS credentials (profile, region, workgroup, optional S3 output location): data catalog databases as schemas with tables, views, columns and partition keys; queries poll and page in, Cancel stops them on the server, the Output tab shows the data scanned, `USE db` switches the database, and Explain / Explain analyze show Athena's plan. An inspection warns when a query on a partitioned table doesn't filter on a partition key
+- Claude features pass on Claude Code's "sign-in ends" warning (first in Claude's notes), and when a request fails because Claude Code's sign-in expired, the error says to run `claude auth login`
+- *Settings → Put Claude's answers in the console*: Claude's query is inserted (or the failed statement replaced) as soon as it arrives, without clicking Insert; `Ctrl/⌘ + Z` undoes it and nothing runs on its own
+- Claude fixes failed statements, in every engine (SQL, Redis/Valkey, MongoDB, DynamoDB, …): when a statement fails, a card above the Output log offers *Fix with Claude*, or with *Settings → Ask Claude when a statement fails* it asks on its own. It sends the statement, the error and the tables it uses (no row data) and returns the corrected statement with what was wrong, to *Replace statement* (undoable) or copy; it never runs it. Sign-in, connection and cancel errors aren't sent
+- Ask Claude to speed up a query from its plan: the plan view sends the query, the plan and the metadata of the tables in it, and Claude returns a faster query and any index it needs, for you to review
+- Export results to Excel (.xlsx: bold, frozen header with a filter; numbers stay numbers), HTML and XML
+- Restore binary pg_dump files (`pg_dump -Fc`) into a PostgreSQL or TimescaleDB database with `pg_restore`: see what the dump holds, pick schemas, schema or data only, `--clean`, ownership and grants, one transaction; progress streams live, Cancel stops it, and it works through SSH tunnels. Newer `pg_restore` versions also restore into servers older than 17
+- Add from AWS (the + above the explorer): scan chosen regions with your AWS credentials for RDS and Aurora databases (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle), DynamoDB and Athena workgroups, and add the ones you tick as connections. An RDS server can become several connections, one per database, each with its own secret and user; servers already added are marked, private ones flagged as needing an SSH tunnel, and AWS-managed master secrets are linked
+- Sign in with AWS Secrets Manager: a connection can read its user and password (and host, port, database where it leaves them empty) from a secret each time it connects, so rotated passwords keep working and nothing is stored. Secrets with their own layout are read too: JSON at any depth (including JSON inside a string), connection URLs, `key=value;` strings or a bare password, with fields found by their usual names; *Check secret* shows where each field was found (never the password) and lets you map any field to a key path
+- Users and roles for PostgreSQL (right-click a connection or database): list roles, create, edit and drop them (with REASSIGN OWNED), and grant or revoke privileges on the database, schemas, tables, sequences and functions. Every change previews its SQL and runs in one transaction; passwords never reach query history or the console
+
+### Fixed
+
+- `Ctrl/⌘ + Enter` runs the statement on the cursor's line: from the indent of an indented line it ran the statement above
+- Manual commit isn't offered on databases without transactions (Cassandra, InfluxDB, QuestDB, Spark, ClickHouse, Athena and the NoSQL engines), where it sent a `BEGIN` they reject before the console's first write
+
 ## [0.31.0] - 2026-12-11
 
 ### Added

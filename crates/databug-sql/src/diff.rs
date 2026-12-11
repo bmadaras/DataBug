@@ -302,7 +302,7 @@ mod tests {
     fn finds_added_removed_changed() {
         let mut a = TableInfo::new("orders", ObjectKind::Table);
         a.columns = vec![col("id", "integer"), col("total", "numeric(12,2)"), col("note", "text")];
-        a.indexes = vec![IndexInfo { name: "o_total".into(), columns: vec!["total".into()], unique: false, primary: false }];
+        a.indexes = vec![IndexInfo { detail: String::new(), name: "o_total".into(), columns: vec!["total".into()], unique: false, primary: false }];
         a.foreign_keys = vec![ForeignKey { name: "fk".into(), columns: vec!["id".into()], ref_schema: "public".into(), ref_table: "x".into(), ref_columns: vec!["id".into()], on_delete: String::new() }];
         let mut b = TableInfo::new("orders", ObjectKind::Table);
         b.columns = vec![col("id", "int4"), col("total", "integer"), col("legacy", "text")];

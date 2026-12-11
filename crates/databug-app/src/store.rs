@@ -48,6 +48,12 @@ pub struct Settings {
     /// dead key.
     #[serde(default = "literal_quotes_default")]
     pub literal_quotes: bool,
+    /// Send a statement that fails to Claude (Claude Code) for a fix.
+    #[serde(default)]
+    pub ai_on_error: bool,
+    /// Put Claude's answers in the console as they arrive, without a click.
+    #[serde(default)]
+    pub ai_auto_insert: bool,
     /// Color overrides per theme: theme → (color key → RGB).
     pub custom_colors: BTreeMap<String, BTreeMap<String, [u8; 3]>>,
     /// Project shown in the explorer; `None` shows every connection.
@@ -101,6 +107,8 @@ impl Default for Settings {
             // Linux input methods compose the quote keys into accents or
             // cancel both characters; Windows already prints both.
             literal_quotes: cfg!(target_os = "linux"),
+            ai_on_error: false,
+            ai_auto_insert: false,
             custom_colors: BTreeMap::new(),
             current_project: None,
             check_updates: true,
